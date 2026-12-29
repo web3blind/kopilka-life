@@ -23,15 +23,17 @@ function assertGoogleLinkProof(context) {
       getDb().prepare('SELECT 1 FROM session_revocations WHERE token_hash = ?').get(match[2])) throw new Error('Google link session revoked');
   return match[2];
 }
-function createGoogleIntent({ userId = null, session = '', refCode = '', timezone = '', locale = 'ru' }) {
+const linkedIntentHash = (intent, browser) => digest(JSON.stringify(['google-link-intent-v1', intent, browser]));
+function createGoogleIntent({ userId = null, session = '', browser = '', refCode = '', timezone = '', locale = 'ru' }) {
   if (!config.googleClientId || !config.googleClientSecret) throw new Error('Google OAuth is not configured');
   const proof = userId ? inspectActiveToken(session) : null;
   if (userId && (proof.status !== 'valid' || proof.userId !== userId)) throw new Error('Google link session revoked');
+  if (userId && (typeof browser !== 'string' || !/^[A-Za-z0-9_-]{32,128}$/.test(browser))) throw new Error('Invalid Google browser');
   const intent = random(), channel = random();
   const db = getDb();
   db.prepare('DELETE FROM google_oauth_intents WHERE expires_at < ?').run(Math.floor(Date.now()/1000));
   db.prepare(`INSERT INTO google_oauth_intents (intent_hash,channel,user_id,ref_code,timezone,locale,expires_at,session_hash)
-    VALUES (?,?,?,?,?,?,?,?)`).run(digest(intent), channel, userId, String(refCode).slice(0,64), String(timezone).slice(0,80), normalizeLocale(locale), Math.floor(Date.now()/1000)+600, userId ? `${proof.revision === undefined ? 0 : proof.revision}:${sessionHash(session)}` : null);
+    VALUES (?,?,?,?,?,?,?,?)`).run(userId ? linkedIntentHash(intent, browser) : digest(intent), channel, userId, String(refCode).slice(0,64), String(timezone).slice(0,80), normalizeLocale(locale), Math.floor(Date.now()/1000)+600, userId ? `${proof.revision === undefined ? 0 : proof.revision}:${sessionHash(session)}` : null);
   return { launchUrl: `${appOrigin()}/api/auth/google/authorize?intent=${encodeURIComponent(intent)}`, channel };
 }
 function beginGoogleIntent(intent, browser) {
@@ -39,10 +41,12 @@ function beginGoogleIntent(intent, browser) {
   if (typeof browser !== 'string' || !/^[A-Za-z0-9_-]{32,128}$/.test(browser)) throw new Error('Invalid Google browser');
   const db = getDb();
   return db.transaction(() => {
-    const row = db.prepare('SELECT * FROM google_oauth_intents WHERE intent_hash = ?').get(digest(intent));
+    // Legacy unbound rows are accepted only for ordinary anonymous login.
+    const row = db.prepare('SELECT * FROM google_oauth_intents WHERE intent_hash = ? AND user_id IS NOT NULL').get(linkedIntentHash(intent, browser)) ||
+      db.prepare('SELECT * FROM google_oauth_intents WHERE intent_hash = ? AND user_id IS NULL').get(digest(intent));
     if (!row || row.expires_at < Date.now()/1000) throw new Error('Invalid Google intent');
     assertGoogleLinkProof(row);
-    db.prepare('DELETE FROM google_oauth_intents WHERE intent_hash = ?').run(digest(intent));
+    db.prepare('DELETE FROM google_oauth_intents WHERE intent_hash = ?').run(row.intent_hash);
     return beginGoogleAuth({ browser, userId: row.user_id, refCode: row.ref_code, timezone: row.timezone, locale: row.locale, channel: row.channel, sessionHashValue: row.session_hash });
   })();
 }

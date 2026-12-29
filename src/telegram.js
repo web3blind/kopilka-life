@@ -3,6 +3,8 @@ const config = require('./config');
 const { normalizeLocale, t } = require('./i18n');
 const TELEGRAM_OUTBOUND_TIMEOUT_MS = 15 * 1000;
 async function callTelegram(method, payload) {
+  if (config.isProduction && (!config.botToken || config.botToken === 'replace_me'))
+    throw Object.assign(new Error('Telegram is not configured'), { permanent: true });
   if (!config.botToken || config.botToken === 'replace_me' || config.nodeEnv === 'test') { console.log(`[telegram:dry] ${method}`, JSON.stringify(payload)); return { ok: true, dryRun: true }; }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), TELEGRAM_OUTBOUND_TIMEOUT_MS);
@@ -11,10 +13,17 @@ async function callTelegram(method, payload) {
   try {
     res = await fetch(`https://api.telegram.org/bot${config.botToken}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: controller.signal });
     data = await res.json().catch(() => ({}));
+  } catch (_) {
+    throw Object.assign(new Error('Telegram transport outcome is uncertain'), { uncertain: true });
   } finally {
     clearTimeout(timeout);
   }
-  if (!res.ok || !data.ok) { console.error(`Telegram API error ${method}:`, res.status, JSON.stringify(data)); throw new Error(`Telegram API error: ${res.status}`); }
+  if (!res.ok || data?.ok !== true) {
+    const error = new Error(`Telegram API error: ${res.status}`);
+    error.uncertain = res.status >= 500 || res.ok;
+    console.error('Telegram API request failed:', method, res.status, error.uncertain ? 'uncertain' : 'rejected');
+    throw error;
+  }
   return data;
 }
 function miniAppKeyboard(locale) { return { inline_keyboard: [[{ text: t(locale, 'bot.open'), web_app: { url: config.webappUrl } }]] }; }

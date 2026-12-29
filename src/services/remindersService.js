@@ -5,10 +5,10 @@ const push = require('./pushService');
 const { nextDueAt: computeNextDueAt, normalizeHHMM, normalizeTimezone, localDateString } = require('../time');
 const { normalizeLocale, t } = require('../i18n');
 
-function hasDeliveryChannel(user) {
+function hasDeliveryChannel(user, prepare) {
   const id = String(user.telegram_id || '');
   return Boolean((id && !/^(vk:|email:|google:)/.test(id)) || (user.vk_id && user.vk_messages_allowed) ||
-    getDb().prepare('SELECT 1 FROM push_subscriptions WHERE user_id = ? AND session_revision = ? LIMIT 1').get(user.id, user.session_revision));
+    prepare('SELECT 1 FROM push_subscriptions WHERE user_id = ? AND session_revision = ? LIMIT 1').get(user.id, user.session_revision));
 }
 function isVkPermissionError(error) {
   const code = Number(error?.code);
@@ -28,23 +28,34 @@ function clearScheduledRemindersForUser(userId) {
   return getDb().prepare("DELETE FROM reminders WHERE user_id = ? AND type = 'evening' AND status = 'scheduled' AND sent_at IS NULL").run(userId).changes;
 }
 function scheduleNextReminderForUser(userId, options = {}) {
-  const db = getDb(), user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
-  if (!user || !user.reminders_enabled || !hasDeliveryChannel(user)) {
-    db.prepare("DELETE FROM reminders WHERE user_id = ? AND type = 'evening' AND status = 'scheduled' AND sent_at IS NULL AND due_at > ?")
+  const db = getDb();
+  return scheduleNextReminder(userId, options, sql => db.prepare(sql));
+}
+function scheduleNextReminder(userId, options, prepare) {
+  const user = prepare('SELECT * FROM users WHERE id = ?').get(userId);
+  if (!user || !user.reminders_enabled || !hasDeliveryChannel(user, prepare)) {
+    prepare("DELETE FROM reminders WHERE user_id = ? AND type = 'evening' AND status = 'scheduled' AND sent_at IS NULL AND due_at > ?")
       .run(userId, new Date().toISOString());
     return null;
   }
-  if (options.replace) db.prepare("DELETE FROM reminders WHERE user_id = ? AND type = 'evening' AND status = 'scheduled' AND sent_at IS NULL AND due_at > ?")
+  if (options.replace) prepare("DELETE FROM reminders WHERE user_id = ? AND type = 'evening' AND status = 'scheduled' AND sent_at IS NULL AND due_at > ?")
     .run(userId, new Date().toISOString());
-  const existing = db.prepare("SELECT * FROM reminders WHERE user_id = ? AND type = 'evening' AND status = 'scheduled' AND sent_at IS NULL ORDER BY due_at LIMIT 1").get(userId);
+  const existing = prepare("SELECT * FROM reminders WHERE user_id = ? AND type = 'evening' AND status = 'scheduled' AND sent_at IS NULL ORDER BY due_at LIMIT 1").get(userId);
   if (existing) return existing;
   const dueAt = nextDueAt(normalizeHHMM(user.evening_reminder_time), normalizeTimezone(user.timezone));
-  db.prepare("INSERT OR IGNORE INTO reminders (user_id, type, due_at, status) VALUES (?, 'evening', ?, 'scheduled')").run(userId, dueAt);
-  return db.prepare('SELECT * FROM reminders WHERE user_id = ? AND due_at = ?').get(userId, dueAt);
+  prepare("INSERT OR IGNORE INTO reminders (user_id, type, due_at, status) VALUES (?, 'evening', ?, 'scheduled')").run(userId, dueAt);
+  return prepare('SELECT * FROM reminders WHERE user_id = ? AND due_at = ?').get(userId, dueAt);
 }
 function scheduleRemindersForEnabledUsers() {
-  const users = getDb().prepare('SELECT id FROM users WHERE reminders_enabled = 1').all();
-  users.forEach(user => scheduleNextReminderForUser(user.id)); return users.length;
+  const db = getDb();
+  const users = db.prepare('SELECT id FROM users WHERE reminders_enabled = 1').all();
+  // Reuse compiled SQL only for this discovery; every row is still read afresh.
+  const statements = new Map();
+  const prepare = sql => {
+    if (!statements.has(sql)) statements.set(sql, db.prepare(sql));
+    return statements.get(sql);
+  };
+  users.forEach(user => scheduleNextReminder(user.id, {}, prepare)); return users.length;
 }
 function contractReminderText(userId, locale, now = new Date()) {
   const db = getDb(), user = db.prepare('SELECT timezone, locale FROM users WHERE id = ?').get(userId);
@@ -131,7 +142,7 @@ async function sendDueReminders(limit = 20) {
           const expired = delivery.channel === 'push' && [404, 410].includes(status);
           if (expired && delivery.subscription_id) db.prepare('DELETE FROM push_subscriptions WHERE id = ? AND user_id = ?').run(delivery.subscription_id, reminder.user_id);
           if (delivery.channel === 'vk' && isVkPermissionError(error)) markVkMessagesDenied(reminder.user_id);
-          const ambiguous = (delivery.channel === 'telegram' && !/^Telegram API error: \d+$/.test(String(error?.message))) ||
+          const ambiguous = (delivery.channel === 'telegram' && (error?.uncertain || !/^Telegram API error: \d+$/.test(String(error?.message)))) ||
             (delivery.channel === 'push' && !status);
           const permanent = expired || ambiguous || (delivery.channel === 'push' ? [400, 401, 403].includes(status) : isPermanentDeliveryError(error));
           const retry = !permanent && delivery.attempts + 1 < 3;

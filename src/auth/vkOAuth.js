@@ -29,14 +29,31 @@ function validOpaque(value) {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{20,80}$/.test(value);
 }
 
-function oauthContext({ action = 'auth', userId = null, refCode = '', timezone = '', locale = 'ru' } = {}) {
+function oauthContext({ action = 'auth', userId = null, refCode = '', timezone = '', locale = 'ru', session = '' } = {}) {
+  let binding = {};
+  if (action === 'link') {
+    const inspected = require('./session').inspectActiveToken(session);
+    if (inspected.status !== 'valid' || inspected.userId !== Number(userId)) throw new Error('VK OAuth link target session is invalid');
+    const expiresAt = JSON.parse(Buffer.from(session.split('.')[0], 'base64url').toString()).exp;
+    binding = { sessionHash: hash(session), sessionRevision: inspected.revision || 0, sessionExpiresAt: expiresAt };
+  }
   return {
+    ...binding,
     action: action === 'link' ? 'link' : 'auth',
     userId: userId ? Number(userId) : null,
     refCode: String(refCode || '').slice(0, 64),
     timezone: String(timezone || '').slice(0, 80),
     locale: String(locale || '').slice(0, 8)
   };
+}
+
+function assertOAuthLinkContext(context, now = Date.now()) {
+  if (context.action !== 'link') return;
+  const db = getDb(), user = db.prepare('SELECT session_revision FROM users WHERE id = ?').get(context.userId);
+  if (!/^[a-f0-9]{64}$/.test(context.sessionHash || '') || !user || user.session_revision !== context.sessionRevision ||
+      !Number.isSafeInteger(context.sessionExpiresAt) || context.sessionExpiresAt <= now ||
+      db.prepare('SELECT 1 FROM session_revocations WHERE token_hash = ?').get(context.sessionHash))
+    throw new Error('VK OAuth link target session is invalid or revoked');
 }
 
 function stateTtlMs() {
@@ -54,13 +71,17 @@ function createOAuthIntent(context = {}, now = Date.now()) {
   return { intent, channel };
 }
 
-function createOAuthLinkProof({ targetUserId, vkId, channel }, now = Date.now()) {
+function createOAuthLinkProof({ targetUserId, vkId, channel, sessionHash }, now = Date.now()) {
   const target = Number(targetUserId);
   const providerUserId = String(vkId || '');
   if (!Number.isSafeInteger(target) || target < 1) throw new Error('VK OAuth link target is invalid');
   if (!/^[1-9]\d{0,19}$/.test(providerUserId)) throw new Error('VK OAuth provider identity is invalid');
   if (!validOpaque(channel)) throw new Error('VK OAuth handoff channel is invalid');
-  const proof = randomBase64Url(24);
+  if (!/^[a-f0-9]{64}$/.test(sessionHash || '')) throw new Error('VK OAuth link target session is missing');
+  const nonce = randomBase64Url(24);
+  const signature = crypto.createHmac('sha256', sessionHash).update(`${nonce}:${target}:${channel}`).digest('base64url');
+  // Bind the opaque proof to its initiating bearer without a schema change or exposing that bearer.
+  const proof = nonce + signature;
   const db = getDb();
   pruneStates(db, now);
   db.prepare('INSERT INTO vk_oauth_link_proofs (proof_hash, target_user_id, vk_id, channel, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)')
@@ -68,7 +89,7 @@ function createOAuthLinkProof({ targetUserId, vkId, channel }, now = Date.now())
   return proof;
 }
 
-function consumeOAuthLinkProof(proof, targetUserId, now = Date.now()) {
+function consumeOAuthLinkProof(proof, targetUserId, now = Date.now(), session = '') {
   if (!validOpaque(proof)) throw new Error('VK OAuth link proof is invalid');
   const target = Number(targetUserId);
   if (!Number.isSafeInteger(target) || target < 1) throw new Error('VK OAuth link target session is invalid');
@@ -78,6 +99,12 @@ function consumeOAuthLinkProof(proof, targetUserId, now = Date.now()) {
     const row = db.prepare('SELECT * FROM vk_oauth_link_proofs WHERE proof_hash = ?').get(hash(proof));
     if (!row || row.consumed_at !== null || row.expires_at <= now) throw new Error('VK OAuth link proof is invalid, used, or expired');
     if (Number(row.target_user_id) !== target) throw new Error('VK OAuth link target session does not match');
+    const inspected = require('./session').inspectActiveToken(session, now);
+    if (inspected.status !== 'valid' || inspected.userId !== target) throw new Error('VK OAuth link target session does not match');
+    const expected = crypto.createHmac('sha256', hash(session)).update(`${proof.slice(0, 32)}:${target}:${row.channel}`).digest('base64url');
+    const supplied = Buffer.from(proof.slice(32));
+    if (!session || supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, Buffer.from(expected)))
+      throw new Error('VK OAuth link target session does not match');
     const consumed = db.prepare('UPDATE vk_oauth_link_proofs SET consumed_at = ? WHERE proof_hash = ? AND consumed_at IS NULL').run(now, row.proof_hash);
     if (consumed.changes !== 1) throw new Error('VK OAuth link proof is invalid, used, or expired');
     return { targetUserId: target, vkId: String(row.vk_id), channel: String(row.channel) };
@@ -96,6 +123,7 @@ function consumeState(state, browserBinding, now = Date.now()) {
     const consumed = db.prepare('UPDATE vk_oauth_states SET consumed_at = ? WHERE state_hash = ? AND consumed_at IS NULL').run(now, row.state_hash);
     if (consumed.changes !== 1) throw new Error('VK OAuth state is invalid, used, or expired');
     const context = JSON.parse(row.context_json);
+    assertOAuthLinkContext(context, now);
     return { ...context, codeVerifier: row.code_verifier };
   })();
 }
@@ -113,6 +141,7 @@ function beginOAuthIntent(intent, browserBinding, now = Date.now()) {
     pruneStates(db, now);
     const row = db.prepare('SELECT * FROM vk_oauth_intents WHERE intent_hash = ?').get(hash(intent));
     if (!row || row.consumed_at !== null || row.expires_at <= now) throw new Error('VK OAuth intent is invalid, used, or expired');
+    assertOAuthLinkContext(JSON.parse(row.context_json), now);
     const consumed = db.prepare('UPDATE vk_oauth_intents SET consumed_at = ? WHERE intent_hash = ? AND consumed_at IS NULL').run(now, row.intent_hash);
     if (consumed.changes !== 1) throw new Error('VK OAuth intent is invalid, used, or expired');
     const state = randomBase64Url(24);
@@ -256,4 +285,4 @@ function buildOAuthWindowDocument(retryAfter = 0) {
   return { html, nonce, csp: `default-src 'none'; script-src 'nonce-${nonce}'; connect-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` };
 }
 
-module.exports = { buildOAuthCallbackDocument, buildOAuthWindowDocument, createOAuthIntent, beginOAuthIntent, exchangeCode, consumeState, createOAuthLinkProof, consumeOAuthLinkProof, oauthRedirectUri, codeChallenge, validBrowserBinding, buildOAuthHandoffDocument, appOrigin };
+module.exports = { assertOAuthLinkContext, buildOAuthCallbackDocument, buildOAuthWindowDocument, createOAuthIntent, beginOAuthIntent, exchangeCode, consumeState, createOAuthLinkProof, consumeOAuthLinkProof, oauthRedirectUri, codeChallenge, validBrowserBinding, buildOAuthHandoffDocument, appOrigin };

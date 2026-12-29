@@ -132,7 +132,8 @@
           attachment: { type: 'url', text: 'open', url: 'https://vk.com/app54723764' }
         });
       } catch (error) {
-        if (error?.error_data?.error_reason === 'User denied') return 'cancelled';
+        if (error?.error_data?.error_reason === 'User denied' ||
+            (error?.error_type === 'client_error' && error?.error_data?.error_code === 4)) return 'cancelled';
         throw error;
       }
       if (response?.result !== true && !response?.code_data) throw new Error('VK story editor unavailable');

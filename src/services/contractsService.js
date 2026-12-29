@@ -2,15 +2,22 @@ const { getDb } = require('../db');
 const { localDateInTimeZone, weekRangeForTimeZone } = require('../utils/timezone');
 const { normalizeLocale, t } = require('../i18n');
 const { sanitizeText } = require('../utils/sanitize');
+const titleSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+function titleLength(value) {
+  let count = 0;
+  for (const _ of titleSegmenter.segment(value)) count += 1;
+  return count;
+}
 const CLOSE_POINTS = { completed: 10, not_completed_donated: 3, too_hard: 0, cancelled: 0 };
-function contractText(value, maxLength, lengthError) {
+function contractText(value, maxLength, lengthError, graphemes = false) {
   if (value == null) return '';
   if (typeof value !== 'string') throw new Error('error.contractTextType');
   // Validate raw input too: markup/whitespace must not hide an oversized value.
-  if (value.length > maxLength) throw new Error(lengthError);
+  const length = graphemes ? titleLength : (text) => text.length;
+  if (length(graphemes ? value.trim() : value) > maxLength) throw new Error(lengthError);
   const clean = sanitizeText(value, { maxLength: 0 });
   // Link neutralization can expand text. Reject rather than truncate that result.
-  if (clean.length > maxLength) throw new Error(lengthError);
+  if (length(clean) > maxLength) throw new Error(lengthError);
   return clean;
 }
 function contractStake(value) {
@@ -42,7 +49,7 @@ function getLatestContract(userId) { return getDb().prepare('SELECT * FROM weekl
 function createContract(userId, input) {
   if (getCurrentContract(userId)) throw new Error('error.contractExists');
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('error.contractInputType');
-  const cleanTitle = contractText(input.title, 120, 'error.contractTitleTooLong');
+  const cleanTitle = contractText(input.title, 120, 'error.contractTitleTooLong', true);
   const cleanTarget = contractText(input.targetValue, 300, 'error.contractTargetTooLong');
   const cleanStake = contractStake(input.stakeAmount);
   const cleanReward = contractText(input.rewardDescription, 300, 'error.contractRewardTooLong');

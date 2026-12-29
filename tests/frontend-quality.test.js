@@ -66,7 +66,7 @@ test('requestJson bounds a stalled response and aborts its fetch', async () => {
   let aborted = false;
   c.setTimeout = (fn) => setTimeout(fn, 5);
   c.fetch = (_path, opts) => new Promise((_, reject) => opts.signal.addEventListener('abort', () => { aborted = true; reject(new Error('aborted')); }));
-  await assert.rejects(run(`requestJson('/api/me')`), /время|tim|ответ/i);
+  await assert.rejects(run("requestJson('/api/me')"), error => error.message === run("L('readTimeout')"));
   assert.equal(aborted, true);
 });
 
@@ -319,7 +319,7 @@ test('7639521 dismissed Ready ignores late duplicates but preserves newer warnin
   assert.equal(node('statusRegion').textContent, '');
   run(`setStatus('durable warning','error');setStatus(L('ready'),'info','ready')`);
   assert.equal(node('statusRegion').textContent, 'durable warning');
-  run(`setVerifiedUser({id:2});setStatus(L('ready'),'info','ready')`);
+  run(`setVerifiedUser({id:2});$('appShell').hidden=false;setStatus(L('ready'),'info','ready')`);
   assert.notEqual(node('statusRegion').textContent, '');
   assert.equal(node('dismissStatus').hidden, false);
 });

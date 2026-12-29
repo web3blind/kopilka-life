@@ -13,7 +13,7 @@ self.addEventListener('fetch', event => {
     try {
       return await fetch(request);
     } catch (_) {
-      return new Response('Нет соединения. Проверьте интернет и обновите страницу.', {
+      return new Response('Нет соединения. Проверьте интернет и обновите страницу. / Offline. Check your connection and reload.', {
         status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }
       });
     }
@@ -22,8 +22,8 @@ self.addEventListener('fetch', event => {
 self.addEventListener('push', event => {
   let data = {};
   try { data = event.data?.json() || {}; } catch (_) { /* display a generic reminder */ }
-  const title = typeof data.title === 'string' ? data.title.slice(0, 100) : 'Копилка жизни';
-  const body = typeof data.body === 'string' ? data.body.slice(0, 500) : 'Можно заглянуть в Копилку жизни.';
+  const title = typeof data.title === 'string' ? data.title.slice(0, 100) : 'Копилка жизни / Life Harbor';
+  const body = typeof data.body === 'string' ? data.body.slice(0, 500) : 'Можно заглянуть в Копилку жизни. / You can visit Life Harbor.';
   event.waitUntil(self.registration.showNotification(title, { body, tag: 'kopilka-evening', data: { url: '/' } }));
 });
 self.addEventListener('notificationclick', event => {

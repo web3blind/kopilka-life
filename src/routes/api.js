@@ -96,7 +96,9 @@ const OAUTH_BROWSER_COOKIE = 'kopilka_oauth_browser';
 function readCookie(req, name) {
   for (const value of String(req.get('cookie') || '').split(';')) {
     const [key, ...rest] = value.trim().split('=');
-    if (key === name) return decodeURIComponent(rest.join('='));
+    if (key === name) {
+      try { return decodeURIComponent(rest.join('=')); } catch (_) { return ''; }
+    }
   }
   return '';
 }
@@ -160,7 +162,7 @@ router.post('/auth/google/start', authLimiter, (req, res) => {
   const session = inspectActiveToken((req.get('authorization') || '').replace(/^Bearer\s+/i, ''));
   if (linked && session.status !== 'valid') return res.status(401).json({ error: 'Сначала войди в свой аккаунт.' });
   try {
-    return res.json(createGoogleIntent({ userId: linked ? session.userId : null, session: linked ? bearer(req) : '',
+    return res.json(createGoogleIntent({ userId: linked ? session.userId : null, session: linked ? bearer(req) : '', browser: linked ? googleBrowser(req, res) : '',
       refCode: req.body.refCode, timezone: req.body.timezone, locale: req.body.locale }));
   } catch (_) { return res.status(503).json({ error: 'Google-вход пока недоступен.' }); }
 });
@@ -297,6 +299,7 @@ router.post('/settings/telegram-link-intent', authRequired, authLimiter, (req, r
 router.post('/auth/telegram-link-claim', authLimiter, (req, res) => {
   res.set('Cache-Control', 'no-store');
   try {
+    if (req.body.consent !== true) return res.status(400).json({ error: 'Подтверди привязку Telegram.' });
     const validated = validateTelegramInitData(req.body.initData, config.botToken, { maxAgeSeconds: 600 });
     const params = new URLSearchParams(req.body.initData);
     return res.json(claimLinkIntent(validated, params.get('start_param'), params.get('hash')));
@@ -342,7 +345,7 @@ router.post('/auth/vk-oauth/intent', authLimiter, (req, res) => {
       userId = verifyToken((req.get('authorization') || '').replace(/^Bearer\s+/i, ''));
       if (!userId) return res.status(401).json({ error: 'Сначала войдите в аккаунт, к которому нужно привязать VK.' });
     }
-    const created = createOAuthIntent({ channel: req.body.channel, action, userId, refCode: req.body.refCode || '', timezone: req.body.timezone || '', locale: req.body.locale || req.locale || 'ru' });
+    const created = createOAuthIntent({ channel: req.body.channel, action, userId, session: action === 'link' ? bearer(req) : '', refCode: req.body.refCode || '', timezone: req.body.timezone || '', locale: req.body.locale || req.locale || 'ru' });
     const launchUrl = new URL('/api/auth/vk-oauth/start', appOrigin());
     launchUrl.searchParams.set('intent', created.intent);
     res.json({ launchUrl: launchUrl.toString(), channel: created.channel });
@@ -392,7 +395,8 @@ router.post('/auth/vk-oauth/complete', authLimiter, async (req, res) => {
     const vkId = String(tokens.user_id);
     if (stateContext.action === 'link') {
       if (!stateContext.userId) throw new Error('VK OAuth link target is missing');
-      const linkProof = createOAuthLinkProof({ targetUserId: Number(stateContext.userId), vkId, channel: stateContext.channel });
+      require('../auth/vkOAuth').assertOAuthLinkContext(stateContext);
+      const linkProof = createOAuthLinkProof({ targetUserId: Number(stateContext.userId), vkId, channel: stateContext.channel, sessionHash: stateContext.sessionHash });
       return send({ channel: stateContext.channel, action: 'link', linkProof });
     }
     const firstName = await getVkFirstName(vkId);
@@ -407,7 +411,7 @@ router.post('/auth/vk-oauth/complete', authLimiter, async (req, res) => {
 });
 router.post('/auth/vk-oauth/finalize-link', authRequired, authLimiter, (req, res) => {
   try {
-    const verified = consumeOAuthLinkProof(String(req.body.proof || ''), req.user.id);
+    const verified = consumeOAuthLinkProof(String(req.body.proof || ''), req.user.id, Date.now(), bearer(req));
     const mergeOffer = buildVkMergeOffer(req.user.id, verified.vkId, bearer(req));
     if (mergeOffer) return res.status(409).json(mergeOffer);
     const user = linkVkUser(req.user.id, verified.vkId);
@@ -462,7 +466,7 @@ router.post('/account/merge-vk/preview', authRequired, (req, res) => {
     res.status(400).json({ error: 'Не удалось подготовить слияние аккаунтов.' });
   }
 });
-router.post('/account/merge-vk/confirm', authRequired, (req, res) => {
+router.post('/account/merge-vk/confirm', authRequired, authLimiter, (req, res) => {
   try {
     const result = applyMergeByToken(req.body.mergeToken || '', req.user.id, bearer(req));
     res.json({ token: createToken(result.user.id), user: publicUser(result.user), preview: result.preview, summary: getSummary(result.user.id), week: getWeekSummary(result.user.id) });
@@ -475,23 +479,47 @@ router.post('/account/merge-vk/confirm', authRequired, (req, res) => {
     res.status(400).json({ error: 'Не удалось объединить аккаунты.' });
   }
 });
-router.get('/profile', authRequired, (req, res) => {
-  const stats = profileStats(req.user.id);
+function privateProfile(user, locale) {
+  const stats = profileStats(user.id);
   const botLink = config.botUsername ? `https://t.me/${config.botUsername.replace(/^@/, '')}?startapp=${stats.refCode}` : null;
   const vkAppBase = config.vkAppId ? `https://vk.com/app${config.vkAppId}` : null;
-  res.json({ profile: {
-    ...publicUser(req.user),
+  return {
+    ...publicUser(user),
     ...stats,
-    artifacts: artifactSummary(req.user.id),
+    artifacts: artifactSummary(user.id),
     refLink: `${config.webappUrl}?ref=${stats.refCode}`,
     profileLink: `${config.webappUrl}/p/${stats.refCode}`,
     botLink,
     telegramProfileLink: botLink ? telegramProfileLink(stats.refCode) : null,
-    telegramStoryCardUrl: storyCardUrl(stats.refCode, 'telegram', req.locale),
-    vkStoryCardUrl: storyCardUrl(stats.refCode, 'vk', req.locale),
+    telegramStoryCardUrl: storyCardUrl(stats.refCode, 'telegram', locale),
+    vkStoryCardUrl: storyCardUrl(stats.refCode, 'vk', locale),
     vkRefLink: vkAppBase ? `${vkAppBase}#ref=${stats.refCode}` : null,
     vkProfileLink: vkAppBase ? `${vkAppBase}#profile=${stats.refCode}` : null
-  } });
+  };
+}
+router.get('/profile', authRequired, (req, res) => res.json({ profile: privateProfile(req.user, req.locale) }));
+router.get('/startup-data', authRequired, (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  let history;
+  try {
+    history = getHistory(req.user.id, { date: req.query.date, days: req.query.days === undefined ? 7 : Number(req.query.days) });
+  } catch (error) {
+    return res.status(400).json({ error: userError(req.locale, error.message) });
+  }
+  // One response avoids eight competing mobile requests without partial UI data.
+  const summary = getSummary(req.user.id);
+  const week = getWeekSummary(req.user.id);
+  const currentContract = getCurrentContract(req.user.id);
+  return res.json({
+    summary,
+    week,
+    history,
+    current: { contract: currentContract },
+    product: getProductLayer(req.user.id, req.query.goal, req.locale, { week, currentContract }),
+    profile: { profile: privateProfile(req.user, req.locale) },
+    artifacts: { artifacts: listArtifacts(req.user.id) },
+    support: listSupportActions(req.user.id, req.query.source || 'web', req.locale)
+  });
 });
 router.post('/day-scene-story', authRequired, storyLimiter,
   (req, res, next) => req.is('image/png') ? next() : res.status(415).json({ error: 'PNG required' }),

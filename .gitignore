@@ -13,3 +13,20 @@ tests/*-evidence.md
 tests/referral-privacy-qa/
 # Historical prototype depends on a locally generated HTML snippet.
 tests/timezone-settings-browser-qa.py
+
+# Private operational and runtime state
+.env
+.env.*
+!.env.example
+data/
+logs/
+backups/
+audits/
+records/
+PLAN.md
+plan.md
+node_modules
+__pycache__/
+*.sqlite*
+*.pem
+*.key

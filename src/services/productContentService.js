@@ -42,10 +42,11 @@ function getPractices(goal = 'calm', locale) {
   };
 }
 
-function buildWeeklyReview(userId, locale) {
+function buildWeeklyReview(userId, locale, snapshot = {}) {
   const lang = normalizeLocale(locale);
-  const week = getWeekSummary(userId);
-  const currentContract = getCurrentContract(userId);
+  const week = snapshot.week || getWeekSummary(userId);
+  // An explicit null means this request already checked for an active contract.
+  const currentContract = Object.hasOwn(snapshot, 'currentContract') ? snapshot.currentContract : getCurrentContract(userId);
   const latestContract = currentContract || getLatestContract(userId);
   const top = week.topCategories[0]?.title;
   const parts = [];
@@ -69,12 +70,12 @@ function buildWeeklyReview(userId, locale) {
   };
 }
 
-function getProductLayer(userId, goal, locale) {
+function getProductLayer(userId, goal, locale, snapshot) {
   return {
     dailyHint: dailyHintForUser(userId, locale),
     contractTemplates: getContractTemplates(locale, userId),
     contractDays: contractDaysForUser(userId),
-    weeklyReview: buildWeeklyReview(userId, locale),
+    weeklyReview: buildWeeklyReview(userId, locale, snapshot),
     practices: getPractices(goal, locale)
   };
 }

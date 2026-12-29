@@ -93,7 +93,9 @@ function userHasOwnedData(userId) {
   const referrals = db.prepare('SELECT COUNT(*) AS count FROM users WHERE referrer_id = ?').get(userId).count;
   const loginIdentities = db.prepare('SELECT COUNT(*) AS count FROM login_identities WHERE user_id = ?').get(userId).count;
   const aiSummaries = db.prepare('SELECT COUNT(*) AS count FROM ai_weekly_summaries WHERE user_id = ?').get(userId).count;
-  return entries + contracts + reminders + artifacts + supportActions + referrals + loginIdentities + aiSummaries > 0;
+  const referralAliases = db.prepare('SELECT COUNT(*) AS count FROM merged_ref_codes WHERE user_id = ?').get(userId).count;
+  const pushSubscriptions = db.prepare('SELECT COUNT(*) AS count FROM push_subscriptions WHERE user_id = ?').get(userId).count;
+  return entries + contracts + reminders + artifacts + supportActions + referrals + loginIdentities + aiSummaries + referralAliases + pushSubscriptions > 0;
 }
 function linkVkUser(userId, vkId) {
   const db = getDb();

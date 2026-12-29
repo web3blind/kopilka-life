@@ -69,7 +69,7 @@
   if (isStandalone) return;
 
   let dialog, content, title, opener, request, scrollPosition, scrollRestoration;
-  let closing = false;
+  let closing = false, closeTimer;
   const historyKey = 'kopilkaLegalDocument';
   const historyOwner = Math.random().toString(36).slice(2);
   const ownsEntry = (state) => state?.[historyKey]?.owner === historyOwner;
@@ -79,7 +79,8 @@
     dialog.className = 'document-dialog';
     dialog.setAttribute('aria-modal', 'true');
     dialog.setAttribute('aria-labelledby', 'document-view-title');
-    dialog.innerHTML = '<div class="document-toolbar"><span id="document-view-title" tabindex="-1">Документ</span><button type="button" class="secondary" data-document-close>Закрыть документ</button></div><div class="document-content" aria-live="polite"></div>';
+    // Static shell only; imported public document content is sanitized below.
+    dialog.innerHTML = '<div class="document-toolbar"><span id="document-view-title" tabindex="-1">Документ</span><button type="button" class="secondary" data-document-close>Закрыть документ</button></div><p class="sr-only" role="status" data-document-status></p><div class="document-content"></div>';
     document.body.append(dialog);
     title = dialog.querySelector('#document-view-title');
     content = dialog.querySelector('.document-content');
@@ -130,6 +131,7 @@
     dialog.querySelector('[data-document-close]').textContent = text('legalClose', 'Закрыть документ');
     content.setAttribute('aria-busy', 'true');
     content.textContent = text('legalLoading', 'Загружаем документ…');
+    dialog.querySelector('[data-document-status]').textContent = content.textContent;
     content.scrollTop = 0;
     title.focus({ preventScroll: true });
     try {
@@ -190,7 +192,10 @@
       content.replaceChildren(message, retry);
     } finally {
       clearTimeout(timeout);
-      if (request === controller) content.removeAttribute('aria-busy');
+      if (request === controller) {
+        content.removeAttribute('aria-busy');
+        dialog.querySelector('[data-document-status]').textContent = '';
+      }
     }
   }
 
@@ -214,6 +219,7 @@
   }
 
   function hide() {
+    clearTimeout(closeTimer);
     request?.abort();
     request = null;
     dialog.close();
@@ -228,7 +234,16 @@
     if (!dialog?.open || closing) return;
     if (ownsEntry(history.state)) {
       closing = true;
-      history.back();
+      const recover = () => {
+        if (!closing || !dialog.open) return;
+        if (ownsEntry(history.state)) {
+          const state = { ...history.state }; delete state[historyKey];
+          history.replaceState(state, '');
+        }
+        hide();
+      };
+      closeTimer = setTimeout(recover, 500);
+      try { history.back(); } catch (_) { recover(); }
     } else hide();
   }
 

@@ -42,6 +42,11 @@ router.post('/webhook', async (req, res) => {
     if (!markUpdateDone(update.update_id, claim.attempt)) throw new Error('Telegram update claim was superseded');
     res.json({ ok: true });
   } catch (error) {
+    if (error?.uncertain) {
+      if (!markUpdateDone(update.update_id, claim.attempt)) return res.status(503).json({ ok: false, retryable: true });
+      console.error('Webhook outbound outcome uncertain; replay suppressed');
+      return res.json({ ok: true, uncertain: true });
+    }
     markUpdateFailed(update.update_id, claim.attempt, error && error.message ? error.message : error);
     console.error('Webhook error:', error.message);
     res.status(500).json({ ok: false });

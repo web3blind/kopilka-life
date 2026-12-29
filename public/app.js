@@ -1,6 +1,6 @@
 window.KopilkaStartup?.mark('app-executed');
 const I18N = window.KopilkaI18n;
-const CLIENT_VERSION = '20261029-ai-assistant1';
+const CLIENT_VERSION = '20261123-audit1';
 const storage = {
   get(key) { try { return window.localStorage?.getItem(key) || ''; } catch (_) { return ''; } },
   set(key, value) { try { window.localStorage?.setItem(key, value); } catch (_) { /* storage may be unavailable in some WebViews */ } },
@@ -159,7 +159,7 @@ window.addEventListener('storage', event => {
 let pendingInstallPrompt = null;
 function outsideMiniApp() {
   return !isVkMiniApp() && window.vkBridge?.isWebView?.() !== true &&
-    !window.Telegram?.WebApp?.initData && !window.TelegramWebviewProxy &&
+    !telegramLaunchInitData() && !window.TelegramWebviewProxy &&
     !/(?:^|[?#&])tgWebApp(?:Data|Platform)=/.test(location.search + location.hash);
 }
 function setVkAttributionVisibility() {
@@ -389,9 +389,25 @@ function referralLikeCode(value) {
   return /^[A-Z0-9]{4,24}$/.test(code) ? code : '';
 }
 function isVkMiniApp() { return Boolean(vkLaunchParams()); }
+// The Telegram SDK is a third-party script served by telegram.org. That host is
+// often slow or unreachable from Russian mobile networks, and the signed launch
+// payload is already in our own URL (Telegram puts it in the hash as
+// tgWebAppData). Read the payload locally so a blocked SDK host cannot turn a
+// valid Mini App launch into a login screen or a startup failure.
+function telegramLaunchInitData() {
+  try {
+    const direct = window.Telegram?.WebApp?.initData;
+    if (direct) return direct;
+    const raw = `${window.location.hash || ''}&${window.location.search || ''}`;
+    const match = raw.match(/[#&?]tgWebAppData=([^&]+)/);
+    if (!match) return '';
+    const value = decodeURIComponent(match[1]);
+    return /(?:^|&)hash=[^&]+/.test(value) ? value : '';
+  } catch (_) { return ''; }
+}
 function supportSurface() {
   if (isVkMiniApp()) return 'vk';
-  if (window.Telegram?.WebApp?.initData) return 'telegram';
+  if (telegramLaunchInitData()) return 'telegram';
   return 'web';
 }
 async function initVkBridge() {
@@ -454,7 +470,7 @@ async function startGoogleOAuth(action) {
   // Open synchronously during the click: VK runs the app inside an iframe and
   // Google forbids its sign-in page there. The first-party popup owns the cookie.
   const popup = window.open('/api/auth/google/window', '_blank', 'popup,width=520,height=720');
-  if (!popup) throw new Error('Разреши всплывающее окно и попробуй снова.');
+  if (!popup) throw new Error(L('googlePopupBlocked'));
   state.googleOAuthWindow = popup;
   state.googleOAuthAction = action;
   try {
@@ -465,7 +481,7 @@ async function startGoogleOAuth(action) {
     const target = new URL(launchUrl);
     if (target.origin !== window.location.origin || target.pathname !== '/api/auth/google/authorize' || !target.searchParams.get('intent') || !channel) throw new Error(L('loginFailed'));
     state.googleOAuthChannel = channel;
-    if (popup.closed) throw new Error('Окно входа закрыто. Попробуй снова.');
+    if (popup.closed) throw new Error(L('googlePopupClosed'));
     popup.location.replace(target.href);
     state.googleOAuthMonitor = window.setInterval(() => {
       if (state.googleOAuthWindow !== popup) { window.clearInterval(state.googleOAuthMonitor); return; }
@@ -676,7 +692,8 @@ function setLoginStatus(text, type = 'info') {
   if (!region) return;
   // Provider diagnostics can be English/internal; give an actionable localized
   // recovery instruction rather than leaking callback/state implementation.
-  region.textContent = type === 'error' ? L('oauthLoginRetry') : String(text || '');
+  const known = [L('googlePopupBlocked'), L('googlePopupClosed')].includes(text);
+  region.textContent = type === 'error' && !known ? L('oauthLoginRetry') : String(text || '');
   region.classList.toggle('error', type === 'error');
 }
 function escapeHtml(value) { return String(value ?? '').replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[char])); }
@@ -716,14 +733,14 @@ async function requestJson(path, options = {}, token = state.token) {
     const res = await fetch(path, { ...options, headers, signal: controller.signal }).catch((error) => {
       if (controller.signal.aborted) throw error;
       // Only fetch transport failures: HTTP/validation explanations stay intact.
-      throw new Error(L('networkUnavailable'));
+      throw new Error(L(!options.method || ['GET', 'HEAD'].includes(options.method.toUpperCase()) ? 'readNetworkUnavailable' : 'networkUnavailable'));
     });
     const data = await res.json();
     if (epoch !== authEpoch || logoutEpoch !== storage.get('kopilkaLogoutEpoch')) throw new Error(L('signedOutSite'));
     if (res.status === 429 && (path === '/api/auth/vk' || path.startsWith('/api/auth/vk-oauth/'))) beginVkAuthCooldown(Number(res.headers.get('Retry-After')));
     return { res, data };
   } catch (error) {
-    if (controller.signal.aborted) throw new Error(L('requestTimeout'));
+    if (controller.signal.aborted) throw new Error(L(!options.method || ['GET', 'HEAD'].includes(options.method.toUpperCase()) ? 'readTimeout' : 'requestTimeout'));
     throw error;
   } finally { clearTimeout(timeout); activeRequests.delete(controller); }
 }
@@ -735,8 +752,8 @@ async function renewSurfaceSession() {
     state.token = '';
     const refCode = captureRefCode();
     let result = null;
-    if (window.Telegram?.WebApp?.initData) {
-      result = await requestJson('/api/auth/telegram', { method: 'POST', body: JSON.stringify({ initData: window.Telegram.WebApp.initData, refCode, timezone: detectTimezone() }) }, '');
+    if (telegramLaunchInitData()) {
+      result = await requestJson('/api/auth/telegram', { method: 'POST', body: JSON.stringify({ initData: telegramLaunchInitData(), refCode, timezone: detectTimezone() }) }, '');
     } else if (isVkMiniApp()) {
       let launchParams = vkLaunchParams();
       result = await requestJson('/api/auth/vk', { method: 'POST', body: JSON.stringify({ launchParams, refCode, timezone: detectTimezone(), locale: locale() }) }, '');
@@ -852,7 +869,7 @@ async function receiveVkOAuthHandoff(event) {
         setStatus(L('mergeNeedsConfirmation'));
         return;
       }
-      await loadData();
+      if (await loadData() === false) return;
       renderSettings();
       switchTab('settings');
       setStatus(L('vkLinked'));
@@ -869,7 +886,6 @@ async function receiveVkOAuthHandoff(event) {
   }
   if (payload.token) {
     if ($('loginScreen')) $('loginScreen').hidden = true;
-    if ($('appShell')) $('appShell').hidden = false;
     await start({ vkOAuthToken: String(payload.token) });
     return;
   }
@@ -1024,6 +1040,11 @@ function clearHistoryEditor() {
 }
 function setVerifiedUser(user) {
   if (state.user?.id !== user?.id) {
+    if (state.user?.id) document.querySelectorAll('#appShell form').forEach(form => form.reset());
+    for (const key of ['summary', 'week', 'currentContract', 'product', 'profile', 'support']) state[key] = null;
+    state.artifacts = []; state.artifactQueue = [];
+    state.settingsDirty = false;
+    if ($('appShell')) $('appShell').hidden = true;
     readyNoticeDismissed = false;
     if (state.user?.id) authEpoch++;
     templateReplaceDecision?.finish(false, false);
@@ -1138,13 +1159,31 @@ function renderWeek() {
   renderHistory();
   renderWeeklyReview(); renderPractices();
 }
+const contractTitleSegmenter = typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+function contractTitleLength(value) {
+  // Legacy engines retain conservative UTF-16 validation; never slice a grapheme.
+  if (!contractTitleSegmenter) return value.length;
+  let count = 0;
+  for (const _ of contractTitleSegmenter.segment(value)) count += 1;
+  return count;
+}
 function updateContractCounters() {
-  // Read the existing native bound; JS length matches maxlength's UTF-16 units.
-  // Descriptions are available on focus, without announcing every keystroke.
+  // Count raw spaces while typing; submission normalizes surrounding whitespace.
+  // Other contract fields retain their existing bounds and financial semantics.
   document.querySelectorAll('#contractForm [data-contract-counter]').forEach((counter) => {
     const field = $(counter.dataset.contractCounter);
-    if (!field || field.maxLength < 0) return;
-    counter.textContent = L('contractCharacterCount', { current: field.value.length, max: field.maxLength });
+    if (!field) return;
+    const title = field.id === 'contractTitle';
+    const max = title ? 120 : field.maxLength;
+    if (max < 0) return;
+    const current = title ? contractTitleLength(field.value) : field.value.length;
+    if (title) {
+      // Constraint validation rejects excess input without damaging drafts, IME or selection.
+      field.setCustomValidity(contractTitleLength(field.value.trim()) > max
+        ? L('contractCharacterCount', { current, max }) : '');
+    }
+    counter.textContent = L('contractCharacterCount', { current, max });
   });
 }
 function renderContract() {
@@ -1296,7 +1335,7 @@ function refreshLinkedLogins() {
     const button = $('unlinkLoginAccounts');
     if (button) button.hidden = !email && !google;
     const status = $('linkedLoginsStatus');
-    if (status) status.textContent = `E-mail: ${email ? 'привязан' : 'не привязан'} · Google: ${google ? 'привязан' : 'не привязан'}`;
+    if (status) status.textContent = `E-mail: ${L(email ? 'loginLinked' : 'loginNotLinked')} · Google: ${L(google ? 'loginLinked' : 'loginNotLinked')}`;
   }).catch(() => { if ($('unlinkLoginAccounts')) $('unlinkLoginAccounts').hidden = true; });
 }
 let settingsTimezoneCatalog = null;
@@ -1362,7 +1401,7 @@ function renderSettings() {
   renderMergePrompt();
 }
 function showTelegramLinkClaim() {
-  const initData = window.Telegram?.WebApp?.initData || '';
+  const initData = telegramLaunchInitData() || '';
   const startParam = new URLSearchParams(initData).get('start_param') || '';
   if (!/^link_[A-Za-z0-9_-]{43}$/.test(startParam) || !state.user) return;
   $('telegramLinkClaim').hidden = false;
@@ -1405,7 +1444,7 @@ function renderProfile() {
   const total = $('partnerTotal'); const active = $('partnerActive');
   if (total) total.textContent = p.totalReferred || 0;
   if (active) active.textContent = n;
-  const inBot = Boolean(window.Telegram?.WebApp?.initData);
+  const inBot = Boolean(telegramLaunchInitData());
   const inVk = isVkMiniApp();
   if ($('accountLinksSection')) $('accountLinksSection').hidden = inVk;
   const link = $('refLink');
@@ -1470,7 +1509,7 @@ function renderRecoveryNotice() {
   const notice = state.recoveryNotice;
   box.hidden = !notice;
   if (!notice) return;
-  if ($('recoveryNoticeTitle')) $('recoveryNoticeTitle').textContent = notice.title || 'Восстановительный бонус';
+  if ($('recoveryNoticeTitle')) $('recoveryNoticeTitle').textContent = notice.title || L('recoveryNoticeTitle');
   if ($('recoveryNoticeText')) $('recoveryNoticeText').textContent = notice.message || '';
   const close = $('recoveryNoticeClose');
   if (close) close.textContent = L('recoveryNoticeClose');
@@ -1655,11 +1694,14 @@ async function refreshOnReturn(force = false) {
   const focused = document.activeElement;
   const focusedId = focused?.id;
   const quickType = focused?.dataset?.entryType;
+  const focusKey = ['gratitudeHint', 'templateId', 'historyDate'].find(key => focused?.dataset?.[key] !== undefined);
+  const focusValue = focusKey ? focused.dataset[focusKey] : null;
   try {
     await withBusy('', loadData); refreshedDay = localDay(); state.refreshFailed = false;
     if (!focused?.isConnected) {
       const replacement = focusedId ? $(focusedId) : quickType ? document.querySelector(`button[data-entry-type="${quickType}"]`) : null;
-      replacement?.focus({ preventScroll: true });
+      const keyed = focusKey ? [...document.querySelectorAll('button')].find(button => button.dataset[focusKey] === focusValue) : null;
+      (replacement || keyed)?.focus({ preventScroll: true });
     }
   }
   catch (_) { state.lastRefresh = Date.now(); setStatus(L('refreshUnavailable'), 'error'); }
@@ -1686,24 +1728,80 @@ async function refreshOnReturn(force = false) {
   }
 }
 
+let dataRetryPending = false;
+let dataRetryRead = false;
+function showDataRecovery(error = null, readOnly = false) {
+  let panel = $('dataRecovery');
+  if (!panel) {
+    panel = document.createElement('section');
+    panel.id = 'dataRecovery';
+    panel.className = 'summary-card';
+    panel.setAttribute('aria-labelledby', 'dataHeading');
+    // Fixed markup only; all localized/error content is assigned via textContent.
+    panel.innerHTML = '<h1 id="dataHeading"></h1><p id="dataMessage" role="status" aria-live="polite"></p><button id="dataRetry" type="button"></button>';
+    document.body.insertBefore(panel, $('appShell'));
+  }
+  dataRetryRead = readOnly;
+  panel.hidden = false;
+  $('loginScreen').hidden = true;
+  $('loginRecoveryHint').hidden = true;
+  $('dataHeading').textContent = L('dataHeading');
+  $('dataMessage').textContent = error ? `${L('dataLoadFailed')} ${userSafeErrorMessage(error)}` : L('dataLoading');
+  const retry = $('dataRetry');
+  retry.textContent = L('dataRetry');
+  retry.hidden = !error;
+  retry.disabled = dataRetryPending;
+  retry.onclick = async () => {
+    if (dataRetryPending) return;
+    dataRetryPending = true; retry.disabled = true;
+    try {
+      // Only replay reads. Auth is retried only if it never established identity.
+      if (dataRetryRead && state.token) {
+        if (await loadData() === false) return;
+        await loadPendingMerge();
+        setStatus(state.pendingMerge ? L('mergeNeedsConfirmation') : L('ready'), 'info', state.pendingMerge ? 'merge' : 'ready');
+      } else await start();
+      if (panel.hidden && !$('appShell').hidden) document.querySelector('.tab-bar button[aria-selected="true"]')?.focus({ preventScroll: true });
+    } catch (_) { /* loadData owns the durable recovery or real auth screen */ }
+    finally { dataRetryPending = false; retry.disabled = false; }
+  };
+}
 async function loadData() {
+  const epoch = authEpoch;
+  if (!state.summary || $('appShell')?.hidden) showDataRecovery(null, true);
+  try {
+    const loaded = await readData();
+    if (loaded === false) return false;
+    if ($('dataRecovery')) $('dataRecovery').hidden = true;
+    $('appShell').hidden = false;
+    $('loginScreen').hidden = true;
+    return true;
+  } catch (error) {
+    if (epoch !== authEpoch) return false;
+    if (error.status === 401 || error.status === 403) await showSessionRecovery();
+    else { state.refreshFailed = true; showDataRecovery(error, true); }
+    throw error;
+  }
+}
+async function readData() {
   let epoch = authEpoch;
   const historyGeneration = ++historyReadGeneration;
   state.publicStatus = '';
   const goal = $('practiceGoal')?.value || 'calm';
   const me = await api('/api/me');
-  if (epoch !== authEpoch || historyGeneration !== historyReadGeneration) return;
+  if (epoch !== authEpoch || historyGeneration !== historyReadGeneration) return false;
   setVerifiedUser(me.user);
   epoch = authEpoch;
   rememberRecoveryNotice(me.recoveryNotice);
   const followToday = !state.historyEditingId && state.historyDate === state.history?.todayDate;
   const historyDate = followToday ? '' : state.historyDate;
   const historyQuery = historyDate ? `?date=${encodeURIComponent(historyDate)}&days=7` : '?days=7';
-  const historyRead = api(`/api/history${historyQuery}`).catch(error => {
+  const snapshot = await api(`/api/startup-data${historyQuery}&goal=${encodeURIComponent(goal)}&source=${encodeURIComponent(supportSurface())}`, { cache: 'no-store' }).catch(error => {
     if (epoch !== authEpoch || historyGeneration !== historyReadGeneration) return null;
     throw error;
   });
-  const [summary, week, history, current, product, profile, artifacts, support] = await Promise.all([api('/api/summary/today'), api('/api/entries?range=week'), historyRead, api('/api/contracts/current'), api(`/api/product?goal=${encodeURIComponent(goal)}`), api('/api/profile'), api('/api/artifacts'), api(`/api/support/actions?source=${encodeURIComponent(supportSurface())}`)]);
+  if (!snapshot) return false;
+  const { summary, week, history, current, product, profile, artifacts, support } = snapshot;
   if (state.user?.id !== me.user?.id) preparedDayStory = null;
   if (storage.get('kopilkaPushRetirePending') || (storage.get('kopilkaPushOwner') && storage.get('kopilkaPushOwner') !== String(me.user.id))) {
     storage.set('kopilkaPushRetirePending', '1');
@@ -1711,13 +1809,14 @@ async function loadData() {
     if (retired) storage.remove('kopilkaPushRetirePending');
     storage.remove('kopilkaPushOwner');
   }
-  if (epoch !== authEpoch) return;
+  if (epoch !== authEpoch) return false;
   if (history && historyGeneration === historyReadGeneration) {
     if (history.selectedDate !== state.historyDate) clearHistoryEditor();
     state.history = history; state.historyDate = history.selectedDate;
   }
   state.summary = summary; state.week = week; state.currentContract = current.contract; setVerifiedUser(me.user); state.product = product; state.profile = profile.profile; state.artifacts = artifacts.artifacts || []; state.support = support;
   storage.set('kopilkaLocale', me.user.locale || 'ru');
+  state.refreshFailed = false;
   state.lastRefresh = Date.now();
   refreshedDay = localDay();
   renderAll();
@@ -1726,6 +1825,7 @@ async function loadData() {
 
 // ---------- Site login (outside Telegram Mini App) ----------
 async function showLoginScreen(options = {}) {
+  if ($('dataRecovery')) $('dataRecovery').hidden = true;
   const { landing = true } = options;
   const shell = $('appShell');
   const screen = $('loginScreen');
@@ -1827,9 +1927,8 @@ async function handleTelegramLogin(user) {
     state.token = data.token; setVerifiedUser(data.user); state.sessionRenewalBlocked = false;
     storage.set('kopilkaToken', state.token); storage.set('kopilkaLocale', data.user.locale || 'ru');
     if ($('loginScreen')) $('loginScreen').hidden = true;
-    if ($('appShell')) $('appShell').hidden = false;
     $('connectionStatus').textContent = L('telegramSession');
-    await loadData();
+    if (await loadData() === false) return;
     setStatus(L('ready'), 'info', 'ready');
   } catch (e) {
     if (status) { status.textContent = e.message || L('loginFailed'); status.classList.add('error'); }
@@ -1848,7 +1947,11 @@ window.__kopilkaOnTelegramLink = async (user) => {
 
 async function handleVkAuth({ linkOnly = false, suppressReady = false } = {}) {
   if (!linkOnly && !suppressReady) readyNoticeDismissed = false;
-  if (vkAuthCoolingDown()) { updateVkAuthCooldown(); return { throttled: true }; }
+  if (vkAuthCoolingDown()) {
+    updateVkAuthCooldown();
+    if (!linkOnly) showDataRecovery(new Error(L('vkAuthCooldown').replace('{seconds}', Math.ceil((vkAuthRetryAt - Date.now()) / 1000))), false);
+    return { throttled: true };
+  }
   clientLog('before_vk_auth', `linkOnly=${linkOnly}`);
   await initVkBridge();
   let launchParams = vkLaunchParams();
@@ -1906,16 +2009,15 @@ async function handleVkAuth({ linkOnly = false, suppressReady = false } = {}) {
   state.token = data.token; setVerifiedUser(data.user); state.sessionRenewalBlocked = false;
   storage.set('kopilkaToken', state.token); storage.set('kopilkaLocale', data.user.locale || 'ru');
   if ($('loginScreen')) $('loginScreen').hidden = true;
-  if ($('appShell')) $('appShell').hidden = false;
   $('connectionStatus').textContent = L('vkSession');
-  await loadData();
+  if (await loadData() === false) return;
   if (!suppressReady) setStatus(L('ready'), 'info', 'ready');
   return data;
 }
 
 async function authenticate({ suppressReady = false } = {}) {
   const epoch = authEpoch;
-  const inTelegram = Boolean(window.Telegram?.WebApp?.initData);
+  const inTelegram = Boolean(telegramLaunchInitData());
   const inVk = isVkMiniApp();
   const refCode = captureRefCode();
   if (inVk) {
@@ -1923,19 +2025,18 @@ async function authenticate({ suppressReady = false } = {}) {
     return;
   }
   if (inTelegram) {
-    const initData = window.Telegram.WebApp.initData;
+    const initData = telegramLaunchInitData();
     const data = await api('/api/auth/telegram', { method: 'POST', body: JSON.stringify({ initData, refCode, timezone: detectTimezone() }), authToken: '' });
     rememberRecoveryNotice(data.recoveryNotice);
     preparedDayStory = null;
     state.token = data.token; setVerifiedUser(data.user); state.sessionRenewalBlocked = false; storage.set('kopilkaToken', state.token); storage.set('kopilkaLocale', data.user.locale || 'ru');
     $('connectionStatus').textContent = L('telegramSession');
-    await loadData();
+    if (await loadData() === false) return;
     return;
   }
   if (state.token) {
     try {
-      await loadData();
-      if ($('appShell')) $('appShell').hidden = false;
+      if (await loadData() === false) return;
       if ($('loginScreen')) $('loginScreen').hidden = true;
       $('connectionStatus').textContent = L('connected');
       return;
@@ -1945,12 +2046,7 @@ async function authenticate({ suppressReady = false } = {}) {
         storage.remove('kopilkaToken');
         state.token = '';
       } else {
-        const message = e.message || L('actionFailed');
-        if ($('appShell')) $('appShell').hidden = false;
-        if ($('loginScreen')) $('loginScreen').hidden = true;
-        if ($('connectionStatus')) $('connectionStatus').textContent = message;
-        setStatus(message, 'error');
-        return;
+        throw e;
       }
     }
   }
@@ -2009,8 +2105,10 @@ async function navigateHistory(date) {
 }
 function reconcileHistoryEntry(entry, deleted = false) {
   if (!state.history || !entry || entry.entry_date !== state.history.selectedDate) return;
-  let entries = state.history.selectedEntries.filter((item) => item.id !== entry.id);
-  if (!deleted) entries.push(entry);
+  // A note edit does not change the server's chronological position.
+  const entries = deleted
+    ? state.history.selectedEntries.filter((item) => item.id !== entry.id)
+    : state.history.selectedEntries.map((item) => item.id === entry.id ? entry : item);
   state.history.selectedEntries = entries;
   const day = state.history.days?.find((item) => item.date === state.history.selectedDate);
   if (day) { day.entryCount = entries.length; day.life = entries.reduce((sum, item) => sum + Number(item.life_points || 0), 0); day.titles = entries.map((item) => item.title); }
@@ -2785,9 +2883,10 @@ function bindEvents() {
       state.token = data.token; setVerifiedUser(data.user); state.sessionRenewalBlocked = false;
       storage.set('kopilkaToken', data.token); storage.set('kopilkaLocale', data.user.locale || 'ru');
       $('emailLoginCode').value = '';
-      $('loginScreen').hidden = true; $('appShell').hidden = false;
+      $('loginScreen').hidden = true;
       $('connectionStatus').textContent = L('emailConnected');
-      await loadData(); setStatus(L('ready'), 'info', 'ready');
+      if (await loadData() === false) return;
+      setStatus(L('ready'), 'info', 'ready');
     } catch (e) { $('emailLoginCode').value = ''; status.textContent = e.message; status.classList.add('error'); }
   });
   if (vkBtn) vkBtn.addEventListener('click', async () => {
@@ -2809,7 +2908,7 @@ function bindEvents() {
   });
   $('unlinkLoginAccounts')?.addEventListener('click', async () => {
     if (!state.user || state.publicReadOnly) return;
-    if (!window.confirm('Отвязать e-mail и Google? После этого они не откроют этот аккаунт. VK/Telegram и данные сохранятся.')) return;
+    if (!window.confirm(L('unlinkLoginConfirm'))) return;
     const button = $('unlinkLoginAccounts'); button.disabled = true;
     try {
       await api('/api/settings/unlink-logins', { method: 'POST', body: JSON.stringify({ confirm: true }) });
@@ -2823,8 +2922,8 @@ function bindEvents() {
     if (isVkMiniApp()) return;
     const status = $('telegramLinkStatus');
     try {
-      if (window.Telegram?.WebApp?.initData) {
-        const result = await api('/api/settings/link-telegram', { method: 'POST', body: JSON.stringify({ initData: window.Telegram.WebApp.initData }) });
+      if (telegramLaunchInitData()) {
+        const result = await api('/api/settings/link-telegram', { method: 'POST', body: JSON.stringify({ initData: telegramLaunchInitData() }) });
         setVerifiedUser(result.user); renderSettings(); setStatus(L('telegramLinkDone'));
       } else {
         const cfg = await getPublicConfig();
@@ -2864,7 +2963,7 @@ function bindEvents() {
     const button = $('telegramLinkConsent'); button.disabled = true;
     try {
       await api('/api/auth/telegram-link-claim', { method: 'POST', authToken: '',
-        body: JSON.stringify({ initData: window.Telegram?.WebApp?.initData || '' }) });
+        body: JSON.stringify({ initData: telegramLaunchInitData() || '', consent: true }) });
       button.hidden = true;
       $('telegramLinkClaimStatus').textContent = L('telegramLinkClaimed');
     } catch (error) {
@@ -2969,8 +3068,7 @@ function bindEvents() {
     // Explicitly clear referral context for later profile/story fallbacks.
     if (referral) input.setAttribute('aria-describedby', 'shareFallbackHint referralPrivacyNotice');
     else input.removeAttribute('aria-describedby');
-    input.focus();
-    input.select();
+    if (statusKey !== 'storyCancelled') { input.focus(); input.select(); }
     setStatus(message, statusType, category);
   }
   function vkShareResultStatus(result) {
@@ -2993,7 +3091,7 @@ function bindEvents() {
   async function shareUrl(url, text, referral = false) {
     if (!url) { setStatus(L('shareUnavailable'), 'error'); return; }
     if ($('shareFallback')) $('shareFallback').hidden = true;
-    const inTelegram = Boolean(window.Telegram?.WebApp?.initData);
+    const inTelegram = Boolean(telegramLaunchInitData());
     const tg = window.Telegram?.WebApp;
     if (isVkMiniApp() && window.vkBridge?.send) {
       const shareRequest = { id: ++vkShareRequestId, until: Date.now() + 30000 };
@@ -3052,7 +3150,7 @@ function bindEvents() {
   }
   const shareRefBtn = $('shareRefLink');
   if (shareRefBtn) shareRefBtn.addEventListener('click', () => {
-    const inBot = Boolean(window.Telegram?.WebApp?.initData);
+    const inBot = Boolean(telegramLaunchInitData());
     const inVk = isVkMiniApp();
     const url = state.profile ? (inVk ? (state.profile.vkRefLink || state.profile.refLink || '') : (inBot ? (state.profile.botLink || '') : (state.profile.refLink || ''))) : '';
     void shareUrl(url, L('shareRefText'), true);
@@ -3159,11 +3257,13 @@ function bindEvents() {
 }
 async function start() {
   const { vkOAuthToken = '' } = arguments[0] || {};
+  if ($('appShell')) $('appShell').hidden = true;
+  showDataRecovery();
   readyNoticeDismissed = false;
   setVkAttributionVisibility();
-  const inTelegram = Boolean(window.Telegram?.WebApp?.initData);
+  const inTelegram = Boolean(telegramLaunchInitData());
   const inVk = isVkMiniApp();
-  if (inTelegram || inVk) { if ($('appShell')) $('appShell').hidden = false; if ($('loginScreen')) $('loginScreen').hidden = true; }
+
   // Do not expose actionable quick buttons before the first authenticated
   // summary arrives; a TalkBack press during startup would be silently lost.
   applyStaticI18n();
@@ -3173,18 +3273,23 @@ async function start() {
     // A correlated, explicit OAuth completion just supplied this bearer. Verify
     // it via /me instead of immediately repeating the failed saved launch. This
     // one invocation is not a cached-session shortcut for ordinary startup.
-    if (vkOAuthToken && state.token === vkOAuthToken) await loadData();
-    else await authenticate({ suppressReady: true });
+    if (vkOAuthToken && state.token === vkOAuthToken) {
+      if (await loadData() === false) return;
+    } else await authenticate({ suppressReady: true });
+    if ($('appShell')?.hidden) return;
     await loadPendingMerge();
     setStatus(state.pendingMerge ? L('mergeNeedsConfirmation') : L('ready'), 'info', state.pendingMerge ? 'merge' : 'ready');
   } catch (e) {
     const detail = userSafeErrorMessage(e, inVk ? 'vkOpenFromVk' : 'openFromTelegram');
     clientLog('start_error', detail);
+    if (e.status !== 401 && e.status !== 403) {
+      showDataRecovery(e, dataRetryRead);
+      return;
+    }
     if (inVk || inTelegram) {
       await showLoginScreen({ landing: false });
       const loginStatus = $('loginStatus');
       if (loginStatus) { loginStatus.textContent = detail || L('connectFailed'); loginStatus.classList.add('error'); }
-      if (inVk && e.status === 429) { vkStartupRetry = true; updateVkAuthCooldown(); }
       return;
     }
     $('connectionStatus').textContent = detail || L('connectFailed');
@@ -3196,10 +3301,10 @@ async function start() {
 // opening inside Telegram must never be misread as a plain site.
 function waitForTelegram(maxTries = 200) {
   return new Promise((resolve) => {
-    if (window.Telegram?.WebApp?.initData) return resolve(true);
+    if (telegramLaunchInitData()) return resolve(true);
     let tries = 0;
     const timer = setInterval(() => {
-      if (window.Telegram?.WebApp?.initData) { clearInterval(timer); return resolve(true); }
+      if (telegramLaunchInitData()) { clearInterval(timer); return resolve(true); }
       if (++tries >= maxTries) { clearInterval(timer); return resolve(false); }
     }, 50);
   });
@@ -3239,7 +3344,7 @@ async function renderPublicProfile(code, options = {}) {
     if (cta) cta.addEventListener('click', async () => {
       try {
         if (state.token) { await withBusy(L('connecting'), loadData); switchTab('today', { record: false }); return; }
-        if (isVkMiniApp() || window.Telegram?.WebApp?.initData) { await start(); switchTab('today', { record: false }); return; }
+        if (isVkMiniApp() || telegramLaunchInitData()) { await start(); switchTab('today', { record: false }); return; }
         await showLoginScreen();
       } catch (error) { setStatus(userSafeErrorMessage(error), 'error'); }
     });
@@ -3276,7 +3381,7 @@ async function renderPublicProfile(code, options = {}) {
   }
   const explicitVkOAuthReturn = new URLSearchParams(window.location.search || '').has('vk_oauth_return');
   const consumedVkOAuth = explicitVkOAuthReturn && await consumeVkOAuthResult();
-  if (consumedVkOAuth) { if ($('appShell')) $('appShell').hidden = false; if ($('loginScreen')) $('loginScreen').hidden = true; await start(); return; }
+  if (consumedVkOAuth) {  if ($('loginScreen')) $('loginScreen').hidden = true; await start(); return; }
   if (explicitVkOAuthReturn) {
     window.history.replaceState({}, '', '/');
     storage.remove('kopilkaLastAuthError');
@@ -3286,7 +3391,7 @@ async function renderPublicProfile(code, options = {}) {
   }
   const inVk = isVkMiniApp();
   clientLog('bootstrap', `inVk=${inVk} hasSearch=${Boolean(window.location.search)} hasHash=${Boolean(window.location.hash)} token=${Boolean(state.token)}`);
-  if (inVk) { if ($('appShell')) $('appShell').hidden = false; if ($('loginScreen')) $('loginScreen').hidden = true; }
+  if (inVk) {  if ($('loginScreen')) $('loginScreen').hidden = true; }
   // A VK referral remains attribution-only. A profile hash authenticates the
   // signed recipient first, then replaces their dashboard with the owner's
   // public projection.
@@ -3297,12 +3402,11 @@ async function renderPublicProfile(code, options = {}) {
     if (profileCode && state.user) { await renderPublicProfile(profileCode, { readOnly: true }); applyStaticI18n(); setPublicReadOnlyMode(true); }
     return;
   }
-  const hasTelegramInitData = Boolean(window.Telegram?.WebApp?.initData);
+  const hasTelegramInitData = Boolean(telegramLaunchInitData());
   const looksLikeTelegramLaunch = hasTelegramInitData || /(?:^|[?#&])tgWebApp(?:Data|Platform)=/.test(window.location.search + window.location.hash) || Boolean(window.TelegramWebviewProxy);
   const telegramReady = looksLikeTelegramLaunch ? await waitForTelegram(200) : hasTelegramInitData;
-  const inTelegram = Boolean(telegramReady && window.Telegram?.WebApp?.initData);
+  const inTelegram = Boolean(telegramReady && telegramLaunchInitData());
   if (inTelegram) {
-    if ($('appShell')) $('appShell').hidden = false;
     if ($('loginScreen')) $('loginScreen').hidden = true;
     const profileCode = publicProfileCode();
     captureRefCode();
@@ -3315,7 +3419,6 @@ async function renderPublicProfile(code, options = {}) {
   const bridgeLaunchParams = await freshVkBridgeLaunchParams();
   if (bridgeLaunchParams) {
     state.vkBridgeLaunchParams = bridgeLaunchParams;
-    if ($('appShell')) $('appShell').hidden = false;
     if ($('loginScreen')) $('loginScreen').hidden = true;
     const profileCode = publicProfileCode();
     captureRefCode();
@@ -3332,7 +3435,6 @@ async function renderPublicProfile(code, options = {}) {
     if (await renderPublicProfile(publicCode, { readOnly: true })) { applyStaticI18n(); setPublicReadOnlyMode(true); return; }
   }
   if (state.token) {
-    if ($('appShell')) $('appShell').hidden = false;
     if ($('loginScreen')) $('loginScreen').hidden = true;
     await start();
     return;
@@ -3348,7 +3450,7 @@ async function renderPublicProfile(code, options = {}) {
   const msg = userSafeErrorMessage(error, 'connectFailed');
   clientLog('bootstrap_error', msg);
   try {
-    if ($('appShell')) $('appShell').hidden = false;
+    showDataRecovery(error, false);
     if ($('loginScreen')) $('loginScreen').hidden = true;
     if ($('connectionStatus')) $('connectionStatus').textContent = msg;
     setStatus(msg, 'error');

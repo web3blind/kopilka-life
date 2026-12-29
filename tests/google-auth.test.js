@@ -53,6 +53,39 @@ test('website Google sign-in intent offers account choice without losing browser
   assert.equal(context.locale, 'en');
   assert.throws(() => consumeGoogleState(url.searchParams.get('state'), browser));
 }));
+test('linked intent cannot transfer to another browser before authorize or consume on mismatch', async () => withDb(async () => {
+  const owner = upsertTelegramUser({ id: 54599, first_name: 'Owner' });
+  const browser = 'initiating-website-browser-'.repeat(2);
+  const foreign = 'foreign-website-browser-'.repeat(2);
+  const session = createToken(owner.id);
+  const result = createGoogleIntent({ userId: owner.id, session, browser });
+  const intent = new URL(result.launchUrl).searchParams.get('intent');
+  for (const supplied of ['', foreign]) {
+    assert.throws(() => beginGoogleIntent(intent, supplied), /intent|browser/i);
+    assert.equal(getDb().prepare('SELECT COUNT(*) n FROM google_oauth_intents').get().n, 1);
+    assert.equal(getDb().prepare('SELECT COUNT(*) n FROM google_oauth_states').get().n, 0);
+  }
+  const url = new URL(beginGoogleIntent(intent, browser));
+  const state = url.searchParams.get('state');
+  assert.throws(() => consumeGoogleState(state, foreign));
+  const context = consumeGoogleState(state, browser);
+  assert.equal(resolveGoogleUser({ sub: 'browser-bound-free-sub' }, context).id, owner.id);
+  assert.throws(() => beginGoogleIntent(intent, browser));
+}));
+
+test('legacy unbound link intent fails closed and expired sessions cannot start linking', async () => withDb(async () => {
+  const owner = upsertTelegramUser({ id: 54600, first_name: 'Owner' });
+  const browser = 'initiating-website-browser-'.repeat(2);
+  assert.throws(() => createGoogleIntent({ userId: owner.id, session: createToken(owner.id, 0), browser }), /session|revoked/i);
+  assert.throws(() => createGoogleIntent({ userId: owner.id, session: createToken(owner.id) }), /browser/i);
+  const result = createGoogleIntent({ userId: owner.id, session: createToken(owner.id), browser });
+  const intent = new URL(result.launchUrl).searchParams.get('intent');
+  getDb().prepare('UPDATE google_oauth_intents SET intent_hash = ?').run(require('node:crypto').createHash('sha256').update(intent).digest('hex'));
+  assert.throws(() => beginGoogleIntent(intent, browser), /intent/i);
+  assert.equal(getDb().prepare('SELECT COUNT(*) n FROM google_oauth_intents').get().n, 1);
+  assert.equal(getDb().prepare('SELECT COUNT(*) n FROM google_oauth_states').get().n, 0);
+}));
+
 async function otp(email, requestedBy = null) {
   let code;
   await requestEmailCode({ email, requestedBy, sender: async (_, value) => { code = value; } });
@@ -155,7 +188,7 @@ test('explicit linking to the same owner succeeds and conflicting OTP link rolls
 test('revoked initiating session cannot authorize an in-flight free Google link', async () => withDb(async () => {
   const user = upsertTelegramUser({ id: 54500, first_name: 'Owner' });
   const session = createToken(user.id);
-  const intent = createGoogleIntent({ userId: user.id, session });
+  const intent = createGoogleIntent({ userId: user.id, session, browser: 'browser-random-string-32-characters' });
   getDb().prepare('UPDATE users SET session_revision = session_revision + 1 WHERE id = ?').run(user.id);
   assert.throws(() => beginGoogleIntent(new URL(intent.launchUrl).searchParams.get('intent'), 'browser-random-string-32-characters'), /session|revoked/i);
   assert.equal(getDb().prepare('SELECT COUNT(*) AS n FROM google_oauth_states').get().n, 0);
@@ -165,7 +198,7 @@ test('revoked initiating session cannot authorize an in-flight free Google link'
 test('revoked initiating session cannot write a free Google identity after authorization', async () => withDb(async () => {
   const user = upsertTelegramUser({ id: 54501, first_name: 'Owner' });
   const session = createToken(user.id);
-  const intent = createGoogleIntent({ userId: user.id, session });
+  const intent = createGoogleIntent({ userId: user.id, session, browser: 'browser-random-string-32-characters' });
   const url = new URL(beginGoogleIntent(new URL(intent.launchUrl).searchParams.get('intent'), 'browser-random-string-32-characters'));
   const context = consumeGoogleState(url.searchParams.get('state'), 'browser-random-string-32-characters');
   getDb().prepare('UPDATE users SET session_revision = session_revision + 1 WHERE id = ?').run(user.id);
@@ -179,7 +212,7 @@ test('valid initiating session links free Google and issues bound occupied offer
   const occupied = resolveGoogleUser(google('occupied-sub', 'occupied@example.org'), {});
   const session = createToken(current.id);
   const contextFor = () => {
-    const intent = createGoogleIntent({ userId: current.id, session });
+    const intent = createGoogleIntent({ userId: current.id, session, browser: 'browser-random-string-32-characters' });
     const url = new URL(beginGoogleIntent(new URL(intent.launchUrl).searchParams.get('intent'), 'browser-random-string-32-characters'));
     return consumeGoogleState(url.searchParams.get('state'), 'browser-random-string-32-characters');
   };
@@ -195,7 +228,7 @@ test('Google link intent rejects foreign and revoked bearers; legacy state proof
   const session = createToken(current.id);
   assert.throws(() => createGoogleIntent({ userId: other.id, session }), /session|revoked/i);
   getDb().prepare('UPDATE users SET session_revision = session_revision + 1 WHERE id = ?').run(current.id);
-  assert.throws(() => createGoogleIntent({ userId: current.id, session }), /session|revoked/i);
+  assert.throws(() => createGoogleIntent({ userId: current.id, session, browser: 'browser-random-string-32-characters' }), /session|revoked/i);
   assert.throws(() => assertGoogleLinkProof({ user_id: current.id, session_hash: 'a'.repeat(64) }), /session|revoked/i);
   assert.equal(getDb().prepare('SELECT COUNT(*) AS n FROM google_oauth_intents').get().n, 0);
 }));

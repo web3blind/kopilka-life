@@ -86,7 +86,7 @@
     }
     function addDigest(item, container) {
       const article = document.createElement('article'); article.className = 'ai-weekly-saved';
-      const h = document.createElement('h4'); h.textContent = period(item.period || { start: item.periodStart, end: item.periodEnd, timezone: item.timezone }); article.append(h);
+      const h = document.createElement('h3'); h.textContent = period(item.period || { start: item.periodStart, end: item.periodEnd, timezone: item.timezone }); article.append(h);
       const metadata = document.createElement('p'); metadata.textContent = `${tr(item.topic || 'summary')} · ${tr('days')}: ${item.days || 7}`; article.append(metadata);
       const language = document.createElement('p'); language.className = 'soft-note'; language.textContent = `${tr('savedLanguage')} ${item.locale === 'en' ? 'English' : 'Русский'}`; article.append(language);
       if (item.provider) {
@@ -113,9 +113,12 @@
       selected.textContent = data?.provider ? `${tr('selected')} ${data.provider} · ${tr(data.paidMode ? 'paidMode' : 'freeMode')} · ${data.model}` : '';
       el('aiWeeklyPrivacy').href = locale() === 'en' ? '/privacy.en.html' : '/privacy.html';
       el('aiWeeklyPeriod').textContent = data ? `${tr('period')} ${period(data.period)}` : '';
-      el('aiWeeklyStatus').textContent = status();
+      const statusText = status();
+      if (el('aiWeeklyStatus').textContent !== statusText) el('aiWeeklyStatus').textContent = statusText;
       el('aiWeeklyStatus').classList.toggle('error', Boolean(message === 'error'));
       const valid = Number.isInteger(days) && days >= 1 && days <= 30;
+      el('aiWeeklyCustomDays').setAttribute('aria-invalid', String(!valid));
+      el('aiWeeklyCustomDays').setAttribute('aria-describedby', 'aiWeeklySelectionError');
       const canCreate = valid && data?.available && data?.provider && data?.model && data?.quota?.allowed === true && data?.projectQuota?.allowed !== false && (!message || message === 'empty');
       el('aiWeeklyCustomBox').hidden = el('aiWeeklyDays').value !== 'other';
       el('aiWeeklySelectionError').textContent = valid ? '' : tr('invalid');
@@ -126,15 +129,16 @@
       }
       el('aiWeeklyTopic').value = topic;
       el('aiWeeklyPurpose').textContent = `${tr('purpose')} ${el('aiWeeklyTopic').selectedOptions[0].textContent}`;
-      el('aiWeeklyQuota').textContent = '';
+      let quotaText = '';
       if (data?.quota?.allowed === false && data.quota.nextAvailableAt) {
         const when = new Intl.DateTimeFormat(locale(), { dateStyle: 'long', timeStyle: 'long', timeZone: data.period.timezone }).format(new Date(data.quota.nextAvailableAt));
-        el('aiWeeklyQuota').textContent = `${tr('next')} ${when} (${data.period.timezone})`;
+        quotaText = `${tr('next')} ${when} (${data.period.timezone})`;
       }
       if (data?.projectQuota?.allowed === false && data.projectQuota.nextAvailableAt) {
         const when = new Intl.DateTimeFormat(locale(), { dateStyle: 'long', timeStyle: 'long', timeZone: data.period.timezone }).format(new Date(data.projectQuota.nextAvailableAt));
-        el('aiWeeklyQuota').textContent += `${el('aiWeeklyQuota').textContent ? ' · ' : ''}${tr('projectNext')} ${when} (${data.period.timezone})`;
+        quotaText += `${quotaText ? ' · ' : ''}${tr('projectNext')} ${when} (${data.period.timezone})`;
       }
+      if (el('aiWeeklyQuota').textContent !== quotaText) el('aiWeeklyQuota').textContent = quotaText;
       el('aiWeeklyConsentBox').hidden = !canCreate;
       el('aiWeeklyCreate').disabled = busy || readBusy || !canCreate || !el('aiWeeklyConsent').checked;
       el('aiWeeklyRefresh').disabled = busy || readBusy || !valid;
@@ -268,15 +272,16 @@
       if (who !== owner) { reset(); owner = who; }
       render();
     }
-    function changeSelection() {
+    function changeSelection(loadNow = true) {
       if (confirmation) cancelDelete(false);
       days = Number(el('aiWeeklyDays').value === 'other' ? el('aiWeeklyCustomDays').value : el('aiWeeklyDays').value);
       topic = el('aiWeeklyTopic').value;
       readVersion++; readBusy = false; readChecked = false; data = null; message = ''; el('aiWeeklyConsent').checked = false;
-      render(); void load();
+      render(); if (loadNow) void load();
     }
     el('aiWeeklyDays').addEventListener('change', changeSelection);
-    el('aiWeeklyCustomDays').addEventListener('input', changeSelection);
+    el('aiWeeklyCustomDays').addEventListener('input', () => changeSelection(false));
+    el('aiWeeklyCustomDays').addEventListener('change', () => changeSelection());
     el('aiWeeklyTopic').addEventListener('change', changeSelection);
     el('aiWeeklyConsent').addEventListener('change', render);
     el('aiWeeklyCreate').addEventListener('click', start);

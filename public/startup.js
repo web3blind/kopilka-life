@@ -1,7 +1,7 @@
 /* Early startup guard: independent of app.js/i18n, never an identity proof. */
 (function () {
   'use strict';
-  var version = '20261105-startup1';
+  var version = '20261210-startup-assets1';
   // Ephemeral document correlation only; never storage, identity or launch proof.
   var boot = 'unavailable', started = Date.now(), sdk = 'unknown';
   try {
@@ -25,6 +25,45 @@
   }
   var allowed = ['guard-loaded', 'bridge-loaded', 'app-loaded', 'app-executed', 'i18n-loaded', 'documents-loaded', 'scene-loaded', 'script-failed', 'runtime-error', 'init-native-recovery', 'ui-visible', 'startup-timeout', 'bridge-webview', 'bridge-web', 'init-result', 'init-failed'];
   var seen = {}, count = 0, nativeSent = false, finished = false, failed = false;
+  // A slow mobile channel can deliver the app scripts far later than the first
+  // watch window: observed phone boots finished bootstrap on the 14th-18th
+  // second. Offer recovery only for a real stall, so start with a longer window
+  // and extend it every time another script of ours actually lands.
+  var watchdogTimer = null;
+  var progressEvents = {'i18n-loaded': 1, 'bridge-loaded': 1, 'documents-loaded': 1, 'scene-loaded': 1, 'app-loaded': 1};
+  function armWatchdog(ms) {
+    if (watchdogTimer != null) clearTimeout(watchdogTimer);
+    watchdogTimer = setTimeout(function () {
+      refresh();
+      if (!finished) { log('startup-timeout'); fail(); }
+    }, ms);
+  }
+  // A flaky mobile network can deliver a script response with an empty body. The
+  // element still reports load, so app.js never runs, no error fires and the
+  // screen stays blank. Ask for the app script once more with a fresh URL before
+  // offering recovery. Only the app script is retried: it alone gates the screen.
+  var appRetryDone = false, appRetryTimer = null;
+  function reloadAppScript() {
+    if (appRetryDone) { fail(); return; }
+    appRetryDone = true;
+    if (appRetryTimer != null) { clearTimeout(appRetryTimer); appRetryTimer = null; }
+    var script = document.createElement('script');
+    script.src = '/app.js?r=' + Date.now();
+    script.onload = checkAppExecuted;
+    script.onerror = function () { fail(); };
+    (document.head || document.documentElement).appendChild(script);
+  }
+  function checkAppExecuted() {
+    appRetryTimer = null;
+    if (finished || failed || seen['app-executed'] || visibleUI()) return;
+    reloadAppScript();
+  }
+  function watchAppLoaded() {
+    if (appRetryTimer != null || appRetryDone) return;
+    // Execution marks before the element load event, so this is a short grace
+    // period for an already-running script, not a wait for the whole app.
+    appRetryTimer = setTimeout(checkAppExecuted, 1500);
+  }
   var isVkLaunch = /(?:[?&#])vk_app_id=/.test(window.location.search + window.location.hash);
   function log(event) {
     if (allowed.indexOf(event) < 0 || seen[event] || count >= 16) return;
@@ -40,7 +79,8 @@
   }
   function visibleUI() {
     var app = document.getElementById('appShell'), login = document.getElementById('loginScreen');
-    return Boolean((app && !app.hidden) || (login && !login.hidden));
+    var recovery = document.getElementById('dataRecovery');
+    return Boolean((app && !app.hidden) || (login && !login.hidden) || (recovery && !recovery.hidden));
   }
   function refresh() {
     var screen = document.getElementById('startupScreen');
@@ -174,6 +214,8 @@
     initVkBridge: initVkBridge,
     mark: function (event) {
       log(event);
+      if (progressEvents[event]) armWatchdog(15000);
+      if (event === 'app-loaded') watchAppLoaded();
       if (event === 'bridge-loaded') {
         try {
           var bridge = window.vkBridge;
@@ -189,11 +231,31 @@
       refresh();
     }
   };
+  // A failed third-party script (the Telegram SDK host and similar) is an
+  // observation, not proof that the app cannot start: those hosts are slow or
+  // blocked in some networks, and the bootstrap watchdog below still covers a
+  // real failure. A failed own script keeps the immediate recovery offer.
   window.addEventListener('error', function (event) {
     var target = event.target;
-    var script = target && target.tagName === 'SCRIPT';
+    var tag = target && target.tagName ? String(target.tagName).toUpperCase() : '';
+    // A failed image, stylesheet or font is not proof that the app cannot start.
+    // Only our own scripts gate the screen; a real script exception has no element.
+    if (tag && tag !== 'SCRIPT') return;
+    if (!tag) { log('runtime-error'); fail(); return; }
+    var script = tag === 'SCRIPT';
+    var foreign = false;
+    if (script) {
+      var src = target.getAttribute ? String(target.getAttribute('src') || '') : '';
+      var absolute = /^[a-z][a-z0-9+.-]*:/i.test(src);
+      foreign = absolute && src.indexOf((window.location.origin || '') + '/') !== 0;
+    }
+    // Our own app script is the single gate of the whole screen. On a lossy
+    // mobile channel its response is aborted far more often than the others, so
+    // retry it once instead of showing recovery for a transient drop.
+    var appScript = script && !foreign && /\/app\.js(?:$|\?)/.test(src);
     log(script ? 'script-failed' : 'runtime-error');
-    fail();
+    if (appScript) { reloadAppScript(); return; }
+    if (!script || !foreign) fail();
   }, true);
   window.addEventListener('unhandledrejection', function () { log('runtime-error'); fail(); });
   document.addEventListener('DOMContentLoaded', refresh);
@@ -201,6 +263,7 @@
   // DOM visibility is not native readiness. Keep bounded checks alive even after
   // the authenticated HTML has appeared; never alter the vendor transport/auth.
   if (isVkLaunch) readinessTimer = setTimeout(readinessTick, 0);
-  setTimeout(function () { refresh(); if (!finished) { log('startup-timeout'); fail(); } }, 10000);
+  armWatchdog(30000);
+  setTimeout(refresh, 4000);
   log('guard-loaded');
 })();

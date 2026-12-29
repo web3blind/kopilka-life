@@ -47,7 +47,19 @@ function createApp() {
     const locale = req.query.lang === 'en' ? 'en' : 'ru';
     res.type('html').send(vk ? landingHtml('ru', { vk: true, locale }) : landingHtml(siteRegion(countryFromIp(req.ip)), { locale }));
   });
-  app.use(express.static(path.join(process.cwd(), 'public')));
+  // Versioned asset URLs (?v=...) may live in the phone cache: re-downloading
+  // 197 KB of app.js on every launch is what makes a slow channel feel broken.
+  // HTML and the push service worker must always revalidate.
+  app.use(express.static(path.join(process.cwd(), 'public'), {
+    setHeaders(res, filePath) {
+      const name = path.basename(filePath).toLowerCase();
+      if (name.endsWith('.html') || name === 'push-sw.js') {
+        res.setHeader('Cache-Control', 'no-cache');
+        return;
+      }
+      res.setHeader('Cache-Control', 'public, max-age=604800');
+    }
+  }));
   app.get('/health', (req, res) => res.json({ ok: true }));
   app.use('/api', apiRoutes);
   app.use((err, req, res, next) => {

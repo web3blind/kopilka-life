@@ -54,7 +54,7 @@ if (process.argv.includes('--sync')) {
         g.fire('DOMContentLoaded');
         assert.equal(g.nodes.startupReload.hidden, true);
         assert.equal(g.nodes.startupMessage.textContent, lang === 'en' ? 'Loading the app…' : 'Загружаем приложение…');
-        if (failure === 'watchdog') g.timers.find(t => t.ms === 10000).f();
+        if (failure === 'watchdog') g.timers.find(t => t.ms === 30000).f();
         else g.fire(failure, {target: {tagName: 'SCRIPT'}});
         assert.equal(g.nodes.startupReload.hidden, false);
         assert.match(g.nodes.startupMessage.textContent, lang === 'en' ? /could not/ : /Не удалось/);

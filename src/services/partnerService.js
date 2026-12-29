@@ -99,10 +99,10 @@ async function deliver(job, inquiry) {
   };
   try {
     const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(10000) });
-    const data = await response.json();
     if (response.status === 429) return { state: 'retry', error: 'PROVIDER_RATE_LIMIT' };
     if (response.status >= 400 && response.status < 500) return { state: 'failed', error: 'PROVIDER_REJECTED' };
     if (!response.ok) return { state: 'unknown', error: 'PROVIDER_UNKNOWN' };
+    const data = await response.json();
     if (telegram) {
       if (data.ok !== true || !Number.isSafeInteger(data.result?.message_id) || String(data.result?.chat?.id) !== config.partnerOwnerId) return { state: 'unknown', error: 'PROVIDER_UNKNOWN' };
       return { state: 'sent', providerId: String(data.result.message_id), chat: config.partnerOwnerId };

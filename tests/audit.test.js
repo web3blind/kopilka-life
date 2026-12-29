@@ -57,8 +57,11 @@ async function main() {
 
   getDb();
   const proofTargetUser = createDemoUser('OAuth proof target', 'ru', '', 'UTC');
+  const intentSession = createToken(proofTargetUser.id);
+  const proofSession = createToken(proofTargetUser.id, now);
+  const proofSessionHash = require('node:crypto').createHash('sha256').update(proofSession).digest('hex');
   const browserBinding = 'browser-binding-that-is-long-and-random-enough-123456';
-  const intent = createOAuthIntent({ action: 'link', userId: proofTargetUser.id, refCode: 'ABC123', timezone: 'Europe/Moscow', locale: 'en' });
+  const intent = createOAuthIntent({ action: 'link', userId: proofTargetUser.id, session: intentSession, refCode: 'ABC123', timezone: 'Europe/Moscow', locale: 'en' });
   assert.match(intent.intent, /^[A-Za-z0-9_-]{20,80}$/, 'VK OAuth intent is short and opaque');
   assert.match(intent.channel, /^[A-Za-z0-9_-]{20,80}$/, 'VK OAuth handoff channel is short and opaque');
   const authorizeUrl = new URL(beginOAuthIntent(intent.intent, browserBinding));
@@ -72,15 +75,15 @@ async function main() {
   assert(oauthContext.codeVerifier.length >= 43, 'PKCE verifier is retained server-side');
   assert.throws(() => consumeState(oauthState, browserBinding), /invalid|used|expired/i, 'VK OAuth state cannot be replayed');
   assert.throws(() => beginOAuthIntent(intent.intent, browserBinding), /invalid|used|expired/i, 'VK OAuth intent cannot be replayed');
-  const linkProof = createOAuthLinkProof({ targetUserId: proofTargetUser.id, vkId: '770099', channel: intent.channel }, now);
+  const linkProof = createOAuthLinkProof({ targetUserId: proofTargetUser.id, vkId: '770099', channel: intent.channel, sessionHash: proofSessionHash }, now);
   assert.match(linkProof, /^[A-Za-z0-9_-]{20,80}$/, 'verified VK link proof is opaque and short-lived');
   assert.throws(() => consumeOAuthLinkProof(linkProof, proofTargetUser.id + 1, now + 1), /target|session/i, 'foreign app session cannot consume another account link proof');
-  assert.deepEqual(consumeOAuthLinkProof(linkProof, proofTargetUser.id, now + 2), { targetUserId: proofTargetUser.id, vkId: '770099', channel: intent.channel }, 'original target session consumes its immutable verified VK result');
+  assert.deepEqual(consumeOAuthLinkProof(linkProof, proofTargetUser.id, now + 2, proofSession), { targetUserId: proofTargetUser.id, vkId: '770099', channel: intent.channel }, 'original target session consumes its immutable verified VK result');
   assert.throws(() => consumeOAuthLinkProof(linkProof, proofTargetUser.id, now + 3), /invalid|used|expired/i, 'verified VK link proof cannot be replayed');
-  const expiredLinkProof = createOAuthLinkProof({ targetUserId: proofTargetUser.id, vkId: '770100', channel: intent.channel }, 1000);
+  const expiredLinkProof = createOAuthLinkProof({ targetUserId: proofTargetUser.id, vkId: '770100', channel: intent.channel, sessionHash: proofSessionHash }, 1000);
   assert.throws(() => consumeOAuthLinkProof(expiredLinkProof, proofTargetUser.id, 601000), /invalid|expired/i, 'verified VK link proof expires at the OAuth state boundary');
   const suppliedChannel = 'client-popup-channel-'.repeat(2);
-  const suppliedIntent = createOAuthIntent({ action: 'link', userId: proofTargetUser.id, channel: suppliedChannel });
+  const suppliedIntent = createOAuthIntent({ action: 'link', userId: proofTargetUser.id, session: intentSession, channel: suppliedChannel });
   assert.equal(suppliedIntent.channel, suppliedChannel, 'synchronous popup correlation survives intent creation');
   const suppliedState = new URL(beginOAuthIntent(suppliedIntent.intent, browserBinding)).searchParams.get('state');
   const suppliedContext = consumeState(suppliedState, browserBinding);
@@ -134,14 +137,16 @@ async function main() {
   const originalSetTimeout = global.setTimeout;
   const originalClearTimeout = global.clearTimeout;
   const originalNodeEnv = config.nodeEnv;
+  let outboundAborted = false;
   try {
     config.nodeEnv = 'development';
     global.setTimeout = (callback) => { queueMicrotask(callback); return 1; };
     global.clearTimeout = () => {};
     global.fetch = (_url, options) => new Promise((_resolve, reject) => {
-      options.signal.addEventListener('abort', () => reject(Object.assign(new Error('bounded outbound timeout'), { name: 'AbortError' })), { once: true });
+      options.signal.addEventListener('abort', () => { outboundAborted = true; reject(Object.assign(new Error('bounded outbound timeout'), { name: 'AbortError' })); }, { once: true });
     });
-    await assert.rejects(callTelegram('sendMessage', { chat_id: 1, text: 'timeout fixture' }), /bounded outbound timeout/, 'Telegram outbound request is aborted at its bounded timeout');
+    await assert.rejects(callTelegram('sendMessage', { chat_id: 1, text: 'timeout fixture' }), error => error.uncertain === true && error.message === 'Telegram transport outcome is uncertain', 'ambiguous timeout is sanitized and cannot be retried');
+    assert.equal(outboundAborted, true, 'Telegram outbound request is aborted at its bounded timeout');
   } finally {
     global.fetch = originalFetch;
     global.setTimeout = originalSetTimeout;
@@ -267,16 +272,19 @@ async function main() {
   console.error = (...args) => deliveryErrors.push(args.join(' '));
   try {
     response = await request('/telegram/webhook', { method: 'POST', headers: webhookHeaders, body: JSON.stringify({ update_id: 910002, message: { text: '/start', chat: { id: 556 }, from: { language_code: 'ru' } } }) });
-    assert.equal(response.res.status, 500, 'transient outbound delivery failure remains retryable');
+    assert.equal(response.res.status, 200, 'ambiguous outbound delivery is retired rather than replayed');
+    assert.equal(response.data.uncertain, true);
   } finally {
     global.fetch = requestFetch;
     config.nodeEnv = 'test';
     console.error = originalDeliveryError;
   }
-  assert.equal(deliveryErrors.filter((line) => line.includes('fixture transient delivery failure')).length, 1, 'transient delivery failure is logged once without retry side effects');
-  assert.equal(getDb().prepare('SELECT status FROM telegram_updates WHERE update_id = 910002').get().status, 'failed', 'failed delivery releases the durable claim');
+  assert.equal(deliveryErrors.filter((line) => line.includes('Webhook outbound outcome uncertain')).length, 1, 'uncertain outcome has one closed-vocabulary diagnostic');
+  assert(!deliveryErrors.some(line => line.includes('fixture transient delivery failure')), 'raw transport diagnostics are not logged');
+  assert.equal(getDb().prepare('SELECT status FROM telegram_updates WHERE update_id = 910002').get().status, 'done', 'ambiguous delivery consumes the durable claim');
   response = await request('/telegram/webhook', { method: 'POST', headers: webhookHeaders, body: JSON.stringify({ update_id: 910002, message: { text: '/start', chat: { id: 556 }, from: { language_code: 'ru' } } }) });
-  assert.equal(response.res.status, 200, 'Telegram retries can complete after a transient delivery failure');
+  assert.equal(response.res.status, 200);
+  assert.equal(response.data.duplicate, true, 'Telegram retry cannot repeat an uncertain outbound delivery');
   response = await request('/telegram/webhook', { method: 'POST', body: '{malformed-json' });
   assert.equal(response.res.status, 403, 'webhook secret is checked before JSON body parsing');
   response = await request('/telegram/webhook', { method: 'POST', body: JSON.stringify({ update_id: 910001, message: { text: '/start', chat: { id: 555 }, from: { language_code: 'ru' } } }) });

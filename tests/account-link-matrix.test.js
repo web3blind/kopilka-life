@@ -296,12 +296,12 @@ for (const start of ['email', 'google', 'vk']) {
     assert.equal(created.data.launchUrl, `https://t.me/fixture_bot?startapp=${startParam}`);
     const before = snapshot([current.id, source.id]);
     assert.equal(route('post', '/settings/telegram-link-complete', current, session, { intent }).data.pending, true);
-    assert.equal(route('post', '/auth/telegram-link-claim', null, '', { initData: telegramProof(source.telegram_id) }).statusCode, 400);
-    assert.equal(route('post', '/auth/telegram-link-claim', null, '', { initData: telegramProof(source.telegram_id, startParam).replace(/hash=[^&]+/, 'hash=invalid') }).statusCode, 400);
+    assert.equal(route('post', '/auth/telegram-link-claim', null, '', { initData: telegramProof(source.telegram_id), consent: true }).statusCode, 400);
+    assert.equal(route('post', '/auth/telegram-link-claim', null, '', { initData: telegramProof(source.telegram_id, startParam).replace(/hash=[^&]+/, 'hash=invalid'), consent: true }).statusCode, 400);
     const proof = telegramProof(source.telegram_id, startParam);
-    assert.equal(route('post', '/auth/telegram-link-claim', null, '', { initData: proof }).statusCode, 200);
+    assert.equal(route('post', '/auth/telegram-link-claim', null, '', { initData: proof, consent: true }).statusCode, 200);
     assert.deepEqual(snapshot([current.id, source.id]), before);
-    assert.equal(route('post', '/auth/telegram-link-claim', null, '', { initData: proof }).statusCode, 400);
+    assert.equal(route('post', '/auth/telegram-link-claim', null, '', { initData: proof, consent: true }).statusCode, 400);
     assert.equal(route('post', '/settings/telegram-link-complete', current, wrong, { intent }).statusCode, 400);
     assert.equal(route('post', '/settings/telegram-link-complete', source, session, { intent }).statusCode, 400);
     const offer = route('post', '/settings/telegram-link-complete', current, session, { intent });
@@ -322,11 +322,11 @@ for (const start of ['email', 'google', 'vk']) {
     assert.equal(route('post', '/settings/link-telegram', current, session, { initData: forged }).statusCode, 400);
     assert.equal(users.getUserById(current.id).telegram_id.startsWith(start + ':'), true);
     const proof = telegramProof(id);
-    const linked = route('post', '/settings/link-telegram', current, session, { initData: proof });
+    const linked = route('post', '/settings/link-telegram', current, session, { initData: proof, consent: true });
     assert.equal(linked.statusCode, 200);
     assert.equal(linked.data.user.telegramLinked, true);
     assert.equal(users.upsertTelegramUser({ id }).id, current.id);
-    assert.equal(route('post', '/settings/link-telegram', current, session, { initData: proof }).statusCode, 400);
+    assert.equal(route('post', '/settings/link-telegram', current, session, { initData: proof, consent: true }).statusCode, 400);
   });
 }
 test('occupied identity with record collision blocks and rolls back; session and provider changes invalidate offer', async () => {
@@ -392,10 +392,10 @@ for (const start of ['email', 'google', 'vk', 'telegram']) for (const target of 
       offer = google(subject, `occupied-${next()}@example.invalid`, current.id, session).mergeOffer;
     } else {
       const proof = telegramProof(source.telegram_id);
-      const response = route('post', '/settings/link-telegram', current, session, { initData: proof });
+      const response = route('post', '/settings/link-telegram', current, session, { initData: proof, consent: true });
       assert.equal(response.statusCode, 409);
       offer = response.data;
-      assert.equal(route('post', '/settings/link-telegram', current, session, { initData: proof }).statusCode, 400, 'provider proof replay');
+      assert.equal(route('post', '/settings/link-telegram', current, session, { initData: proof, consent: true }).statusCode, 400, 'provider proof replay');
     }
     assert.equal(offer.mergeRequired, true);
     assert.deepEqual(snapshot([current.id, source.id]), before);

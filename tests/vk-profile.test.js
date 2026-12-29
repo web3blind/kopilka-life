@@ -21,7 +21,7 @@ let provider;
 let profileCalls = [];
 global.fetch = async (url, options) => {
   // Every fetch is fake, including the OAuth code exchange. Unknown traffic fails closed.
-  if (url === config.vkOAuthTokenUrl) return { ok: true, json: async () => ({ user_id: '200000907294' }) };
+  if (url === config.vkOAuthTokenUrl) return { ok: true, json: async () => ({ user_id: '900000000101' }) };
   assert.equal(url, 'https://api.vk.com/method/users.get');
   assert.equal(options.method, 'POST');
   assert.equal(options.redirect, 'error');
@@ -34,10 +34,10 @@ global.fetch = async (url, options) => {
 };
 const { getDb, closeDb } = require('../src/db');
 const users = require('../src/services/usersService');
-const { verifyToken } = require('../src/auth/session');
+const { verifyToken, createToken } = require('../src/auth/session');
 const oauth = require('../src/auth/vkOAuth');
 const router = require('../src/routes/api');
-const vkId = '200000907294';
+const vkId = '900000000101';
 const ok = (firstName = 'Лада', id = vkId) => async () => ({ ok: true, json: async () => ({ response: [{ id, first_name: firstName }] }) });
 function launch(id = vkId) {
   const params = new URLSearchParams({ vk_app_id: '123', vk_ts: String(Math.floor(Date.now() / 1000)), vk_user_id: id });
@@ -58,7 +58,7 @@ async function invoke(routePath, { body = {}, query = {}, cookie = '' } = {}) {
 const login = (extra = {}, id = vkId) => invoke('/auth/vk', { body: { launchParams: launch(id), ...extra } });
 async function oauthLogin(action = 'auth', userId = null) {
   const binding = 'a'.repeat(48);
-  const { intent } = oauth.createOAuthIntent({ action, userId });
+  const { intent } = oauth.createOAuthIntent({ action, userId, session: action === 'link' ? createToken(userId) : '' });
   const state = new URL(oauth.beginOAuthIntent(intent, binding)).searchParams.get('state');
   return invoke('/auth/vk-oauth/complete', {
     body: { state, code: 'fixture-code', device_id: 'fixture-device', user_id: '999', first_name: 'Spoof' },

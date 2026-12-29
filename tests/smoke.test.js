@@ -426,7 +426,7 @@ async function main() {
   const finalizeTargetId = finalizeTarget.data.user.id;
   const finalizeAuth = { authorization: `Bearer ${finalizeTarget.data.token}` };
   const foreignAuth = { authorization: `Bearer ${foreignTarget.data.token}` };
-  const finalizeProof = createOAuthLinkProof({ targetUserId: finalizeTargetId, vkId: '991122', channel: 'link-finalize-channel-123456' });
+  const finalizeProof = createOAuthLinkProof({ targetUserId: finalizeTargetId, vkId: '991122', channel: 'link-finalize-channel-123456', sessionHash: crypto.createHash('sha256').update(finalizeTarget.data.token).digest('hex') });
   const noSessionFinalize = await request('/api/auth/vk-oauth/finalize-link', { method: 'POST', body: JSON.stringify({ proof: finalizeProof }) });
   assert.equal(noSessionFinalize.res.status, 401, 'OAuth link finalize requires the original app session');
   const foreignFinalize = await request('/api/auth/vk-oauth/finalize-link', { method: 'POST', headers: foreignAuth, body: JSON.stringify({ proof: finalizeProof }) });
@@ -439,7 +439,7 @@ async function main() {
   assert.equal(replayFinalize.res.status, 400, 'consumed OAuth link proof cannot be replayed');
 
   const expiredSessionTarget = await request('/api/auth/dev', { method: 'POST', body: JSON.stringify({ firstName: 'Expired OAuth target' }) });
-  const expiredSessionProof = createOAuthLinkProof({ targetUserId: expiredSessionTarget.data.user.id, vkId: '991123', channel: 'expired-session-channel-123' });
+  const expiredSessionProof = createOAuthLinkProof({ targetUserId: expiredSessionTarget.data.user.id, vkId: '991123', channel: 'expired-session-channel-123', sessionHash: crypto.createHash('sha256').update(expiredSessionTarget.data.token).digest('hex') });
   const expiredSessionAuth = { authorization: `Bearer ${createToken(expiredSessionTarget.data.user.id, Date.now() - (require('../src/config').sessionMaxAgeSeconds + 1) * 1000)}` };
   const expiredSessionFinalize = await request('/api/auth/vk-oauth/finalize-link', { method: 'POST', headers: expiredSessionAuth, body: JSON.stringify({ proof: expiredSessionProof }) });
   assert.equal(expiredSessionFinalize.res.status, 401, 'expired target app session cannot finalize OAuth linking');
@@ -448,7 +448,7 @@ async function main() {
   const mergeSource = await request('/api/auth/vk', { method: 'POST', body: JSON.stringify({ launchParams: makeVkLaunchParams(991124, 'test-vk-secure-key') }) });
   getDb().prepare("INSERT INTO entries (user_id, type, title, note, life_points, entry_date) VALUES (?, 'joy', 'Радость', 'merge consent fixture', 1, '2026-09-05')").run(mergeSource.data.user.id);
   const oauthMergeTarget = await request('/api/auth/dev', { method: 'POST', body: JSON.stringify({ firstName: 'OAuth merge target' }) });
-  const mergeProof = createOAuthLinkProof({ targetUserId: oauthMergeTarget.data.user.id, vkId: '991124', channel: 'merge-finalize-channel-12345' });
+  const mergeProof = createOAuthLinkProof({ targetUserId: oauthMergeTarget.data.user.id, vkId: '991124', channel: 'merge-finalize-channel-12345', sessionHash: crypto.createHash('sha256').update(oauthMergeTarget.data.token).digest('hex') });
   assert.equal(getDb().prepare('SELECT vk_id FROM users WHERE id = ?').get(oauthMergeTarget.data.user.id).vk_id, null, 'OAuth callback proof creation does not mutate a merge target');
   const mergeFinalize = await request('/api/auth/vk-oauth/finalize-link', { method: 'POST', headers: { authorization: `Bearer ${oauthMergeTarget.data.token}` }, body: JSON.stringify({ proof: mergeProof }) });
   assert.equal(mergeFinalize.res.status, 409, 'authenticated target finalize preserves explicit existing-account merge consent');
